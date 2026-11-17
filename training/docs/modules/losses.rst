@@ -31,6 +31,8 @@ The following loss functions are available by default:
 -  ``HuberLoss``: Huber loss.
 -  ``LogCoshLoss``: log-cosh loss.
 -  ``CombinedLoss``: Combined component weighted loss.
+-  ``SphericalWaveletAMSELoss``: Global directional spherical-wavelet AMSE,
+   with complementary low-pass MSE; see below.
 
 All the above losses by default are averaged across the grid nodes,
 ensemble dimension and batch size. Losses can also consider specific
@@ -95,8 +97,12 @@ The following probabilistic loss functions are available by default:
    inside it. With step weights that sum to one, an error that is the same
    at every step gives the same score as scoring each step separately and
    averaging.
--  ``WaveletEnergyScoreLoss``: Energy score of the local amount and
+-  ``SphericalWaveletRieszEnergyScore``: Energy score of the local amount and
    direction of structure at wavelet scales, see below.
+-  ``SphericalWaveletJointEnergyScore``: Almost-fair energy score in one
+   joint directional spherical-wavelet feature space.
+-  ``SphericalWaveletPerScaleEnergyScore``: Weighted sum of completed
+   low-pass and per-scale directional energy scores.
 -  ``WeightedMSELoss``: MSE with noise-level weights for EDM diffusion
    transport models.
 
@@ -118,13 +124,18 @@ The ensemble examples below use the standard global ensemble scaler set. Adapt
 the list when the selected training scaler configuration defines different
 scalers.
 
-Wavelet energy score
-====================
+Local Riesz wavelet energy score
+================================
 
-``WaveletEnergyScoreLoss`` rewards the right amount of structure at each
+``SphericalWaveletRieszEnergyScore`` rewards the right amount of structure at each
 scale around each point, lined up the right way, and tolerates small shifts
-in the position of each crest. See ``WaveletEnergyScoreLoss`` and
+in the position of each crest. See ``SphericalWaveletRieszEnergyScore`` and
 ``RieszStructureTensor`` for how it is computed.
+
+``WaveletEnergyScoreLoss`` remains an alias, including its original YAML target
+and module import. Existing configurations, checkpoints and historical
+``wavelet_energy_score`` / ``fwavelet_energy_score`` diagnostic names are
+preserved.
 
 -  The fields are split into dyadic wavelet scales in total wavenumber:
    scale ``j`` covers ``2^(j - 1) < l < 2^(j + 1)``.
@@ -157,7 +168,7 @@ For example, on O1280 (``nlat: 2560``, 12 scales up to T1279), scales 8 to
    training_loss:
       datasets:
          your_dataset_name:
-            _target_: anemoi.training.losses.WaveletEnergyScoreLoss
+            _target_: anemoi.training.losses.SphericalWaveletRieszEnergyScore
             transform: octahedral_sht
             nlat: 2560
             scale_weights: [0, 0, 0, 0, 0, 0, 0, 0, 1.0, 1.0, 1.0, 0]
@@ -183,7 +194,7 @@ Select it through ``model.compile``:
 
    model:
      compile:
-       - module: anemoi.training.losses.WaveletEnergyScoreLoss
+       - module: anemoi.training.losses.SphericalWaveletRieszEnergyScore
 
 For example, on N320 (10 scales up to T319), with the grid-point work compiled
 and the checkpoints switched off:
@@ -194,7 +205,7 @@ and the checkpoints switched off:
      training_loss:
        datasets:
          your_dataset_name:
-           _target_: anemoi.training.losses.WaveletEnergyScoreLoss
+           _target_: anemoi.training.losses.SphericalWaveletRieszEnergyScore
            transform: reduced_sht
            grid: n320
            scale_weights: [0, 0, 0, 0, 0, 0, 1.0, 1.0, 1.0, 0]
@@ -205,7 +216,192 @@ and the checkpoints switched off:
    model:
      compile:
        # keep the modules your model config already lists
-       - module: anemoi.training.losses.WaveletEnergyScoreLoss
+       - module: anemoi.training.losses.SphericalWaveletRieszEnergyScore
+
+Global directional spherical-wavelet losses
+==========================================
+
+These losses use ``SphericalWaveletTransform`` on the native Gaussian grid.
+They do not regrid or require DTCWT/s2wav dependencies. They are distinct from
+``SphericalWaveletRieszEnergyScore``, which scores local smoothed Riesz structure
+descriptors. The existing Riesz score's settings and behavior are unchanged.
+
+The implementations live in ``anemoi.training.losses.deterministic_wavelet``
+(AMSE) and ``anemoi.training.losses.ensemble_wavelet`` (all three ensemble
+wavelet scores). The original
+``anemoi.training.losses.wavelet.WaveletEnergyScoreLoss`` import remains
+available for compatibility. Prefer the public targets shown below in YAML.
+
+The ensemble implementations share grid-to-variable redistribution and variable
+chunk application. Their distance formulas and final reductions deliberately
+remain separate: the Riesz score uses local epsilon-floored distances followed
+by node scalers, whereas the directional scores integrate quadrature inside
+global embeddings and use a clipped-gradient square root.
+
+Geometry and integration
+------------------------
+
+-  Use ``transform: octahedral_sht`` with an even ``nlat >= 8``, or
+   ``transform: reduced_sht`` with ``grid: n320``. ``nlat`` defaults to 192
+   (O96); reduced grids use their own latitude count.
+-  Points must be ordered in Gaussian rings from north to south, with
+   longitude zero first and equally spaced longitudes on each ring.
+   Partial grids and rectangular regional grids are not supported.
+-  ``truncation`` defaults to half the number of latitude rings minus one
+   and must leave room for the gradient's extra degree.
+-  ``scale_weights`` is required and has one finite nonnegative weight for
+   every dyadic band from ``j=0`` through ``ceil(log2(truncation))``.
+   At least one band weight must be positive.
+-  The first positive weight determines the internal ``J_min``. Leading
+   zero bands are absorbed into the complementary low pass, not discarded.
+   Later zeros disable individual bands without adding them to the low pass.
+   For example, ``[0, 0, 0, 0, 1, 1, 1, 1, 1]`` at T255 selects bands
+   4 through 8 and puts the coarser content into the low pass.
+-  Normalized Gaussian quadrature integrates space and five orientation
+   samples use the measure ``2*pi/5``.
+-  All three losses compute in float32/complex64, including under autocast.
+   ``no_autocast`` must be true. For spectral accuracy, also consider
+   ``training.float32_matmul_precision: highest``.
+
+All three loss interfaces use only ``scale_weights``: they no longer accept
+``J_min`` or ``scale_score_weights``. To migrate a configuration with an
+explicit cutoff, prepend that many zeros to its former selected-band weights;
+rename ``scale_score_weights`` to ``scale_weights`` for the per-scale score.
+The underlying transform still accepts ``J_min`` directly.
+
+These are already spatially integrated scores: **all grid-dependent scalers
+are excluded**, including node weights and spatial masks. Such masks cannot
+localize a global wavelet score or repair missing values before the transform.
+Variable and time scalers still apply to completed scores. Only pass complete,
+finite fields and keep ``ignore_nans: false``. AMSE explicitly rejects
+nonfinite fields; the ensemble implementations let them propagate to avoid
+tensor-dependent finite scans in the score path.
+
+Deterministic AMSE
+------------------
+
+``SphericalWaveletAMSELoss`` compares global amplitude and coherence
+statistics at each scale/orientation, and adds low-pass MSE. Its
+``scale_weights`` multiply the band AMSE values and ``lowpass_weight``
+multiplies low-pass MSE, defaulting to one. The positive ``eps`` defaults to
+``1e-8``; no epsilon debiasing is applied.
+
+Predictions and targets must have shape ``[batch, time, 1, grid, variables]``.
+For example, on O96 (four selected bands at T95):
+
+.. code-block:: yaml
+
+   training_loss:
+     datasets:
+       your_dataset_name:
+         _target_: anemoi.training.losses.SphericalWaveletAMSELoss
+         transform: octahedral_sht
+         nlat: 192
+         truncation: 95
+         scale_weights: [0, 0, 0, 0, 1, 1, 1, 1]
+         lowpass_weight: 1.0
+         scalers: []
+
+Joint and per-scale ensemble scores
+-----------------------------------
+
+Both ensemble losses require at least two members, with predictions shaped
+``[batch, time, members, grid, variables]``. Targets have one member, or omit
+the member axis. They use Euclidean distances in a fixed Hilbert embedding,
+not the deterministic AMSE dissimilarity:
+
+-  ``lowpass_weight``, ``amp_weight`` and ``coh_weight`` multiply low-pass,
+   global RMS-amplitude and complex-coherence features, respectively.
+   All default to one and must be finite and nonnegative.
+-  Coherence uses the gate ``1-exp(-|w|**2/tau**2)`` with positive
+   ``tau`` (default 0.15).
+-  ``alpha`` defaults to 0.95. One gives the fair score, zero the empirical
+   score, and intermediate values the almost-fair score.
+-  ``SphericalWaveletJointEnergyScore.scale_weights`` multiply squared
+   feature distances **inside** one joint norm.
+-  ``SphericalWaveletPerScaleEnergyScore.scale_weights`` and
+   ``lowpass_score_weight`` multiply completed scores **outside** their
+   separate square roots. ``lowpass_score_weight`` defaults to one.
+
+For example, N320 at T319 has ten bands; four leading zeros select bands
+4 through 9 and infer ``J_min=4``:
+
+.. code-block:: yaml
+
+   training_loss:
+     datasets:
+       your_dataset_name:
+         _target_: anemoi.training.losses.SphericalWaveletJointEnergyScore
+         transform: reduced_sht
+         grid: n320
+         truncation: 319
+         scale_weights: [0, 0, 0, 0, 1, 1, 1, 1, 1, 1]
+         alpha: 0.95
+         scalers: []
+
+The per-scale alternative is:
+
+.. code-block:: yaml
+
+   training_loss:
+     datasets:
+       your_dataset_name:
+         _target_: anemoi.training.losses.SphericalWaveletPerScaleEnergyScore
+         transform: reduced_sht
+         grid: n320
+         truncation: 319
+         scale_weights: [0, 0, 0, 0, 1, 1, 1, 1, 1, 1]
+         lowpass_score_weight: 1.0
+         alpha: 0.95
+         scalers: []
+
+Examples use no scalers to be self-contained. In training, add the variable
+and output-step scalers defined by your scaler configuration, for example
+``[pressure_level, general_variable, time_steps]``.
+
+Reduction, memory and compilation
+---------------------------------
+
+All three losses average batches and sum time (or weight it with configured
+time scalers). ``squash=False`` returns one score per selected variable.
+AMSE averages variables by default; the two directional ensemble scores
+sum variables by default. Pass ``squash_mode="avg"`` or ``"sum"`` explicitly
+when a common variable reduction is required.
+
+``variables_per_checkpoint`` optionally chunks variables and recomputes
+local transforms during backward. It defaults to null. Grid-sharded fields
+are redistributed across variables before transformation; communication is
+kept outside checkpointed regions. Do not copy the local Riesz score's
+``checkpoint_scales`` option into these configurations.
+
+The ensemble numerical score path has full-graph tests with a traceable
+analysis substitute. This does not establish full-graph compilation through
+the real RingFFT custom-autograd/cache path, nor GPU speed or memory gains.
+
+A combined ensemble objective can keep spatial weighting on CRPS while the
+wavelet score handles its own quadrature:
+
+.. code-block:: yaml
+
+   training_loss:
+     datasets:
+       your_dataset_name:
+         _target_: anemoi.training.losses.combined.CombinedLoss
+         loss_weights: [1.0, 0.1]
+         losses:
+           - _target_: anemoi.training.losses.CRPS
+             alpha: 0.95
+             scalers: [node_weights]
+           - _target_: anemoi.training.losses.SphericalWaveletJointEnergyScore
+             transform: reduced_sht
+             grid: n320
+             scale_weights: [0, 0, 0, 0, 1, 1, 1, 1, 1, 1]
+             scalers: []
+
+Loss state dictionaries retain flat transform-buffer keys. Changing a
+downstream project to these public targets is a separate configuration
+change; complete checkpoints containing old project-specific Hydra targets
+are not automatically rewritten.
 
 ************************
  Combined Loss Functions

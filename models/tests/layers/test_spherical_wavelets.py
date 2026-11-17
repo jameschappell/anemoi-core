@@ -7,6 +7,8 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
+import math
+
 import numpy as np
 import pytest
 import torch
@@ -16,8 +18,10 @@ from anemoi.models.layers.spectral_helpers import InverseSphericalHarmonicTransf
 from anemoi.models.layers.spectral_helpers import SphericalHarmonicTransform
 from anemoi.models.layers.spectral_helpers import latitude_quadrature
 from anemoi.models.layers.spectral_transforms import octahedral_lons_per_lat
+from anemoi.models.layers.spherical_wavelets import InverseSphericalWaveletTransform
 from anemoi.models.layers.spherical_wavelets import RieszStructureTensor
 from anemoi.models.layers.spherical_wavelets import SphericalGradient
+from anemoi.models.layers.spherical_wavelets import SphericalWaveletTransform
 from anemoi.models.layers.spherical_wavelets import s2let_step
 from anemoi.models.layers.spherical_wavelets import scale_degree_ranges
 from anemoi.models.layers.spherical_wavelets import wavelet_kernels
@@ -46,6 +50,204 @@ def band_limited(lons_per_lat: list[int], batch: int, truncation: int, seed: int
     coeffs = torch.randn(batch, truncation + 1, truncation + 1, dtype=torch.complex128, generator=generator).tril()
     coeffs[..., 0] = coeffs[..., 0].real
     return InverseSphericalHarmonicTransform(lons_per_lat, truncation)(coeffs)
+
+
+def directional_adjoint_synthesis(
+    transform: SphericalWaveletTransform,
+    channels: torch.Tensor,
+    lowpass: torch.Tensor,
+) -> torch.Tensor:
+    """Construct synthesis as the full analysis operator's quadrature-weighted adjoint."""
+    probe = torch.zeros_like(lowpass, requires_grad=True)
+    probe_channels, probe_lowpass = transform(probe)
+    pairing = (lowpass * probe_lowpass * transform.area).sum()
+    pairing = pairing + 2 * math.pi * ((channels.conj() * probe_channels).real * transform.area).sum()
+    return torch.autograd.grad(pairing, probe)[0] / transform.area
+
+
+@pytest.mark.parametrize(
+    ("grid_options", "truncation", "j_min"),
+    [
+        ({"nlat": 32}, 15, 0),
+        ({"nlat": 32}, 15, 1),
+        ({"nlat": 32}, 15, 4),
+        ({"nlat": 64}, 31, 2),
+        ({"nlat": 192}, 95, 4),
+        ({"transform": "reduced_sht", "grid": "n320"}, 31, 4),
+    ],
+)
+def test_directional_frame_preserves_energy_and_has_adjoint_synthesis(
+    grid_options: dict,
+    truncation: int,
+    j_min: int,
+) -> None:
+    transform = SphericalWaveletTransform(**grid_options, truncation=truncation, J_min=j_min)
+    inverse = InverseSphericalWaveletTransform(**grid_options, truncation=truncation, J_min=j_min)
+    fields = band_limited(transform.sht.lons_per_lat, 1, truncation, seed=7).float()
+    channels, lowpass = transform(fields)
+    orientations = torch.einsum("...jcp,oc->...jop", channels, transform.orientation_phases)
+    power = (fields.square() * transform.area).sum(-1)
+    transformed_power = (lowpass.square() * transform.area).sum(-1) + (2 * math.pi / 5) * (
+        orientations.abs().square() * transform.area
+    ).sum((-3, -2, -1))
+    torch.testing.assert_close(transformed_power, power, rtol=1e-5, atol=0)
+    reconstructed = inverse(channels, lowpass)
+    error = ((reconstructed - fields).square() * transform.area).sum(-1)
+    assert (error / power).sqrt().max() < 1e-5
+
+
+@pytest.mark.parametrize("leading_shape", [(), (2, 3)])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("standalone", [False, True])
+def test_synthesis_apis_match_full_adjoint_and_have_correct_gradients(
+    leading_shape: tuple[int, ...],
+    dtype: torch.dtype,
+    standalone: bool,
+) -> None:
+    transform = SphericalWaveletTransform(nlat=16, truncation=7, J_min=1)
+    synthesis = InverseSphericalWaveletTransform(nlat=16, truncation=7, J_min=1) if standalone else transform.synthesis
+    generator = torch.Generator().manual_seed(7)
+    shape = (*leading_shape, len(transform.scales), 2, transform.n_grid_points)
+    channels = torch.complex(
+        torch.randn(shape, dtype=dtype, generator=generator),
+        torch.randn(shape, dtype=dtype, generator=generator),
+    ).requires_grad_()
+    lowpass = torch.randn(*leading_shape, transform.n_grid_points, dtype=dtype, generator=generator).requires_grad_()
+    expected = directional_adjoint_synthesis(transform, channels, lowpass)
+    actual = synthesis(channels, lowpass)
+    error = ((actual - expected).square() * transform.area).sum(-1)
+    power = (expected.square() * transform.area).sum(-1)
+    assert (error / power).sqrt().max() < 1e-5
+    probe = torch.randn(lowpass.shape, dtype=dtype, generator=generator)
+    channel_gradient, lowpass_gradient = torch.autograd.grad(
+        (actual * probe * transform.area).sum(), (channels, lowpass)
+    )
+    probe_channels, probe_lowpass = transform(probe)
+    torch.testing.assert_close(channel_gradient, 2 * math.pi * probe_channels * transform.area, rtol=1e-4, atol=1e-6)
+    torch.testing.assert_close(lowpass_gradient, probe_lowpass * transform.area, rtol=1e-4, atol=1e-6)
+
+
+@pytest.mark.parametrize("leading_shape", [(), (2, 3)])
+def test_analysis_synthesis_field_projection_is_idempotent(leading_shape: tuple[int, ...]) -> None:
+    transform = SphericalWaveletTransform(nlat=32, truncation=15, J_min=1)
+    inverse = InverseSphericalWaveletTransform(nlat=32, truncation=15, J_min=1)
+    fields = torch.randn(*leading_shape, transform.n_grid_points, generator=torch.Generator().manual_seed(7))
+    projected = inverse(*transform(fields))
+    repeated = inverse(*transform(projected))
+    error = ((repeated - projected).square() * transform.area).sum(-1)
+    power = (projected.square() * transform.area).sum(-1)
+    assert (error / power).sqrt().max() < 1e-5
+
+
+@pytest.mark.parametrize("leading_shape", [(), (2, 3)])
+def test_synthesis_analysis_coefficient_projection_is_idempotent(leading_shape: tuple[int, ...]) -> None:
+    transform = SphericalWaveletTransform(nlat=32, truncation=15, J_min=1)
+    inverse = InverseSphericalWaveletTransform(nlat=32, truncation=15, J_min=1)
+    generator = torch.Generator().manual_seed(7)
+    channels = torch.randn(
+        *leading_shape, len(transform.scales), 2, transform.n_grid_points, dtype=torch.complex64, generator=generator
+    )
+    lowpass = torch.randn(*leading_shape, transform.n_grid_points, generator=generator)
+    projected_channels, projected_lowpass = transform(inverse(channels, lowpass))
+    repeated_channels, repeated_lowpass = transform(inverse(projected_channels, projected_lowpass))
+    error = (repeated_lowpass - projected_lowpass).square() + 2 * math.pi * (
+        repeated_channels - projected_channels
+    ).abs().square().sum((-3, -2))
+    power = projected_lowpass.square() + 2 * math.pi * projected_channels.abs().square().sum((-3, -2))
+    assert ((error * transform.area).sum(-1) / (power * transform.area).sum(-1)).sqrt().max() < 1e-5
+
+
+@pytest.mark.parametrize("standalone", [False, True])
+def test_synthesis_works_without_gradients(standalone: bool) -> None:
+    transform = SphericalWaveletTransform(nlat=32, truncation=15, J_min=1)
+    synthesis = InverseSphericalWaveletTransform(nlat=32, truncation=15, J_min=1) if standalone else transform.synthesis
+    fields = band_limited(transform.sht.lons_per_lat, 1, 15, seed=7).float()
+    channels, lowpass = transform(fields)
+    channels.requires_grad_()
+    lowpass.requires_grad_()
+    with torch.no_grad():
+        reconstructed = synthesis(channels, lowpass)
+    assert not reconstructed.requires_grad
+    error = ((reconstructed - fields).square() * transform.area).sum(-1)
+    power = (fields.square() * transform.area).sum(-1)
+    assert (error / power).sqrt().max() < 1e-5
+
+
+def test_synthesis_rejects_incompatible_inputs() -> None:
+    transform = SphericalWaveletTransform(nlat=16, truncation=7, J_min=1)
+    channels, lowpass = transform(torch.ones(transform.n_grid_points))
+    for maps, scaling, exception, message in (
+        (channels[..., :-1], lowpass, ValueError, "channels"),
+        (channels[:1], lowpass, ValueError, "channels"),
+        (channels.unsqueeze(0), lowpass, ValueError, "channels"),
+        (channels, lowpass[:-1], ValueError, "lowpass"),
+        (channels.real, lowpass, TypeError, "matching"),
+        (channels, lowpass.double(), TypeError, "matching"),
+        (channels.to("meta"), lowpass, ValueError, "same device"),
+    ):
+        with pytest.raises(exception, match=message):
+            transform.synthesis(maps, scaling)
+
+
+def test_directional_synthesis_discards_harmonics_above_the_truncation() -> None:
+    transform = SphericalWaveletTransform(nlat=32, truncation=15, J_min=1)
+    retained = band_limited(transform.sht.lons_per_lat, 2, 15, seed=7).float()
+    coefficients = torch.zeros(17, 17, dtype=torch.complex64)
+    coefficients[16, 0] = 1
+    discarded = transform.gradient.inverse(coefficients)
+    retained_power = (retained.square() * transform.area).sum(-1)
+    discarded = discarded * (retained_power / (discarded.square() * transform.area).sum()).sqrt()[:, None]
+    fields = retained + discarded
+    channels, lowpass = transform(fields)
+    reconstructed = transform.synthesis(channels, lowpass)
+    error = ((reconstructed - retained).square() * transform.area).sum(-1)
+    assert (error / retained_power).sqrt().max() < 1e-5
+    lost_power = ((reconstructed - fields).square() * transform.area).sum(-1)
+    torch.testing.assert_close(lost_power, retained_power, rtol=1e-5, atol=0)
+
+
+@pytest.mark.parametrize("j_min", [0, 1, 4])
+def test_directional_cutoff_preserves_the_complementary_partition(j_min: int) -> None:
+    transform = SphericalWaveletTransform(nlat=32, truncation=15, J_min=j_min)
+    torch.testing.assert_close(
+        transform.phi.square() + transform.kernels.square().sum(0), torch.ones(16), atol=1e-7, rtol=1e-7
+    )
+    all_bands = SphericalWaveletTransform(nlat=32, truncation=15, J_min=0)
+    torch.testing.assert_close(
+        transform.phi.square(), all_bands.phi.square() + all_bands.kernels[:j_min].square().sum(0)
+    )
+    fields = torch.randn(2, 3, transform.n_grid_points)
+    channels, lowpass = transform(fields)
+    assert channels.shape == (2, 3, len(transform.scales), 2, transform.n_grid_points)
+    assert lowpass.shape == fields.shape
+    assert channels.dtype == torch.complex64
+    torch.testing.assert_close(transform.area.sum(), torch.tensor(1.0))
+
+
+@pytest.mark.parametrize("leading_shape", [(), (2, 3)])
+def test_directional_spin_synthesis_matches_independent_longitude_derivatives(leading_shape: tuple[int, ...]) -> None:
+    transform = SphericalWaveletTransform(nlat=32, truncation=15, J_min=1)
+    fields = torch.randn(*leading_shape, transform.n_grid_points, requires_grad=True)
+    coefficients = transform.sht(fields)
+    a = coefficients * transform.spin_normalisation[:, None]
+    gradients = transform.gradient(torch.stack((a, a * (1j * transform.orders)), dim=-3))
+    scalar = transform.inverse(
+        torch.stack((a * (-transform.ell * (transform.ell + 1))[:, None], a * (-transform.orders.square())), dim=-3)
+    )
+    expected = torch.complex(
+        scalar[..., 0, :]
+        + 2 * transform.cot_theta * gradients[..., 0, 1, :]
+        - 2 * scalar[..., 1, :] / transform.sin_theta.square(),
+        2 * gradients[..., 1, 1, :] / transform.sin_theta + 2 * transform.cot_theta * gradients[..., 0, 0, :],
+    )
+    actual = transform._spin_synthesis(coefficients)
+    error = ((actual - expected).abs().square() * transform.area).sum(-1)
+    power = (expected.abs().square() * transform.area).sum(-1)
+    assert (error / power).sqrt().max() < 1e-5
+    probe = torch.randn_like(expected) * transform.area
+    expected_gradient = torch.autograd.grad((expected.conj() * probe).real.sum(), fields, retain_graph=True)[0]
+    actual_gradient = torch.autograd.grad((actual.conj() * probe).real.sum(), fields)[0]
+    torch.testing.assert_close(actual_gradient, expected_gradient, rtol=1e-4, atol=1e-7)
 
 
 def test_the_step_is_the_s2let_step() -> None:

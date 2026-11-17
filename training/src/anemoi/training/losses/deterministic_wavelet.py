@@ -1,0 +1,267 @@
+# (C) Copyright 2026 Anemoi contributors.
+#
+# This software is licensed under the terms of the Apache Licence Version 2.0
+# which can be obtained at http://www.apache.org/licenses/LICENSE-2.0.
+#
+# In applying this licence, ECMWF does not waive the privileges and immunities
+# granted to it by virtue of its status as an intergovernmental organisation
+# nor does it submit to any jurisdiction.
+
+"""Deterministic directional spherical-wavelet losses on native Gaussian grids."""
+
+import logging
+import math
+from collections.abc import Sequence
+from typing import Literal
+
+import torch
+from torch.distributed.distributed_c10d import ProcessGroup
+from torch.utils.checkpoint import checkpoint
+
+from anemoi.models.distributed.graph import all_to_all_transpose
+from anemoi.models.distributed.graph import gather_tensor
+from anemoi.models.distributed.shapes import ShardSizes
+from anemoi.models.distributed.shapes import get_shard_sizes
+from anemoi.models.layers.spherical_wavelets import SphericalWaveletTransform
+from anemoi.training.losses.base import BaseLoss
+from anemoi.training.losses.base import Squash_mode
+from anemoi.training.utils.enums import TensorDim
+
+LOGGER = logging.getLogger(__name__)
+
+
+def _wavelet_scale_weights(scale_weights: Sequence[float]) -> tuple[int, torch.Tensor]:
+    """Validate full dyadic weights and find the first scale outside the low pass."""
+    weights = torch.as_tensor(scale_weights, dtype=torch.float32)
+    if weights.ndim != 1 or not torch.isfinite(weights).all() or (weights < 0).any():
+        msg = "scale_weights must be a one-dimensional sequence of finite nonnegative weights"
+        raise ValueError(msg)
+    active = torch.nonzero(weights > 0).flatten()
+    if not active.numel():
+        msg = "scale_weights must contain at least one positive weight"
+        raise ValueError(msg)
+    return int(active[0]), weights
+
+
+def _scale_global_scores(
+    loss: BaseLoss,
+    values: torch.Tensor,
+    scaler_indices: tuple[int, ...] | None,
+    without_scalers: list[str] | list[int] | None,
+) -> torch.Tensor:
+    """Apply non-grid scalers to scores that already include spatial integration."""
+    scalers = loss.scaler.resolve(values.ndim)
+    if without_scalers and isinstance(without_scalers[0], int):
+        excluded_dimensions = [int(TensorDim.GRID)]
+        for dimension in without_scalers:
+            if not isinstance(dimension, int):
+                msg = "without_scalers must contain only names or dimensions, not both"
+                raise TypeError(msg)
+            excluded_dimensions.append(dimension + values.ndim if dimension < 0 else dimension)
+        remaining = scalers.without(excluded_dimensions)
+    else:
+        excluded_names: list[str] = [name for name, (dims, _) in scalers.tensors.items() if TensorDim.GRID in dims]
+        for name in without_scalers or []:
+            if not isinstance(name, str):
+                msg = "without_scalers must contain only names or dimensions, not both"
+                raise TypeError(msg)
+            excluded_names.append(name)
+        remaining = scalers.without(excluded_names) if excluded_names else scalers
+    return remaining.scale_iteratively(values, subset_indices=scaler_indices)
+
+
+class SphericalWaveletAMSELoss(SphericalWaveletTransform, BaseLoss):
+    """Global N=3 directional AMSE with complementary low-pass MSE.
+
+    Inputs are normalized deterministic fields ``[B, T, 1, grid, V]``. Computation
+    is float32/complex64, including under mixed precision. Gaussian quadrature
+    replaces grid scalers; variable/time scalers apply to the integrated scores.
+    No epsilon debiasing is applied.
+
+    Parameters
+    ----------
+    transform : {"octahedral_sht", "reduced_sht"}
+        Native Gaussian grid layout.
+    nlat : int
+        Octahedral latitude count. Default 192 (O96).
+    grid : str, optional
+        Reduced Gaussian grid name, currently "n320".
+    truncation : int, optional
+        Highest degree. Defaults to half the ring count minus one.
+    scale_weights : sequence of float
+        One finite nonnegative weight for every dyadic band from j=0 through
+        ceil(log2(truncation)). At least one must be positive. Leading zero
+        bands enter the low pass; subsequent zero weights disable bands without
+        moving their content into the low pass.
+    lowpass_weight : float
+        Nonnegative multiplier of low-pass MSE. Default 1.
+    eps : float
+        Positive amplitude/coherence regularization. Default 1e-8.
+    variables_per_checkpoint : int, optional
+        Recompute transforms in variable chunks during backward.
+    ignore_nans : bool
+        Must be False; the transforms require complete finite fields.
+    no_autocast : bool
+        Must be True; computation always uses float32.
+    """
+
+    name = "spherical_wavelet_amse"
+
+    def __init__(
+        self,
+        *,
+        scale_weights: Sequence[float],
+        transform: Literal["octahedral_sht", "reduced_sht"] = "octahedral_sht",
+        nlat: int = 192,
+        grid: str | None = None,
+        truncation: int | None = None,
+        lowpass_weight: float = 1.0,
+        eps: float = 1e-8,
+        variables_per_checkpoint: int | None = None,
+        ignore_nans: bool = False,
+        no_autocast: bool = True,
+    ) -> None:
+        if ignore_nans:
+            msg = "SphericalWaveletAMSELoss requires complete finite fields; ignore_nans must be False"
+            raise ValueError(msg)
+        if not no_autocast:
+            msg = "SphericalWaveletAMSELoss always computes in float32; no_autocast must be True"
+            raise ValueError(msg)
+        if not math.isfinite(eps) or eps <= 0:
+            msg = "eps must be finite and positive"
+            raise ValueError(msg)
+        if not math.isfinite(lowpass_weight) or lowpass_weight < 0:
+            msg = "lowpass_weight must be finite and nonnegative"
+            raise ValueError(msg)
+        if variables_per_checkpoint is not None and (
+            isinstance(variables_per_checkpoint, bool)
+            or not isinstance(variables_per_checkpoint, int)
+            or variables_per_checkpoint < 1
+        ):
+            msg = "variables_per_checkpoint must be a positive integer or None"
+            raise ValueError(msg)
+        j_min, weights = _wavelet_scale_weights(scale_weights)
+        super().__init__(transform=transform, nlat=nlat, grid=grid, truncation=truncation, J_min=j_min)
+        count = j_min + len(self.scales)
+        if weights.numel() != count:
+            msg = f"scale_weights requires one weight per dyadic scale from j=0 ({count})"
+            raise ValueError(msg)
+        self.eps = eps
+        self.lowpass_weight = lowpass_weight
+        self.variables_per_checkpoint = variables_per_checkpoint
+        weights = weights[j_min:]
+        self.register_buffer("weights", weights)
+        self.register_buffer("orientation_factors", (2 * math.pi / 5) * weights[:, None], persistent=False)
+        LOGGER.info(
+            "Spherical AMSE: T=%d, scales=%s, float32; Gaussian quadrature replaces grid scalers",
+            self.truncation,
+            self.scales,
+        )
+
+    @property
+    def needs_shard_layout_info(self) -> bool:
+        return True
+
+    def _loss_fields(self, prediction: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        """Compute global AMSE per leading field index for inputs ``[..., grid]``."""
+        p, p_scaling = self._analysis(prediction)
+        with torch.no_grad():
+            t, t_scaling = self._analysis(target)
+
+        def statistic(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            """Project complex channel correlations onto five orientations."""
+            matrix = torch.einsum("...jcp,...jdp,p->...jcd", a, b.conj(), self.complex_area)
+            return torch.einsum(
+                "oc,...jcd,od->...jo",
+                self.orientation_phases,
+                matrix,
+                self.orientation_phases_conj,
+            ).real
+
+        prediction_power, target_power, cross_power = statistic(p, p), statistic(t, t), statistic(p, t)
+        a, b = torch.sqrt(prediction_power + self.eps), torch.sqrt(target_power + self.eps)
+        amplitude = (a - b).square()
+        coherence = 2 * torch.maximum(prediction_power, target_power) * (1 - cross_power / (a * b + self.eps))
+        scaling = self.lowpass_weight * ((p_scaling - t_scaling).square() * self.area).sum(-1)
+        return scaling + (amplitude * self.orientation_factors + coherence * self.orientation_factors).sum((-2, -1))
+
+    @staticmethod
+    def _validate_inputs(pred: torch.Tensor, target: torch.Tensor, grid_dim: int | None) -> None:
+        if pred.ndim != 5 or pred.shape != target.shape or pred.shape[2] != 1:
+            msg = "Spherical AMSE requires matching deterministic [batch, time, 1, grid, variables] fields"
+            raise ValueError(msg)
+        if not pred.is_floating_point() or not target.is_floating_point():
+            msg = "Spherical AMSE requires real floating-point fields"
+            raise TypeError(msg)
+        if not pred.shape[0] or not pred.shape[1] or not pred.shape[-1]:
+            msg = "Batch, time and variable dimensions must be nonempty"
+            raise ValueError(msg)
+        if pred.device != target.device:
+            msg = "Prediction and target must be on the same device"
+            raise ValueError(msg)
+        if grid_dim is not None and (not -pred.ndim <= grid_dim < pred.ndim or grid_dim % pred.ndim != TensorDim.GRID):
+            msg = "Spherical AMSE requires grid_dim to select the grid axis (3 or -2)"
+            raise ValueError(msg)
+
+    def forward(
+        self,
+        pred: torch.Tensor,
+        target: torch.Tensor,
+        squash: bool = True,
+        *,
+        scaler_indices: tuple[int, ...] | None = None,
+        without_scalers: list[str] | list[int] | None = None,
+        grid_shard_slice: slice | None = None,
+        group: ProcessGroup | None = None,
+        grid_shard_sizes: ShardSizes = None,
+        grid_dim: int | None = None,
+        squash_mode: Squash_mode = "avg",
+    ) -> torch.Tensor:
+        """Score matching ``[B,T,1,grid,V]`` fields, redistributing grid shards.
+
+        Time is summed (or normalized by time scalers) and batches are averaged.
+        ``squash=False`` returns V scores; otherwise variables are averaged by
+        default, or summed with ``squash_mode="sum"``. Spatial scalers are excluded.
+        """
+        self._validate_inputs(pred, target, grid_dim)
+        is_sharded = grid_shard_slice is not None
+        if is_sharded != (grid_shard_sizes is not None):
+            msg = "grid_shard_slice and grid_shard_sizes must be provided together"
+            raise ValueError(msg)
+        variable_sizes = None
+        if is_sharded:
+            if group is None:
+                msg = "Sharded spherical AMSE requires a process group"
+                raise ValueError(msg)
+            variable_sizes = get_shard_sizes(pred, TensorDim.VARIABLE, group)
+            pred, target = (
+                all_to_all_transpose(x, TensorDim.VARIABLE, variable_sizes, TensorDim.GRID, grid_shard_sizes, group)
+                for x in (pred, target)
+            )
+        if pred.shape[3] != self.n_grid_points:
+            msg = f"Expected {self.n_grid_points} native grid points, got {pred.shape[3]}"
+            raise ValueError(msg)
+        if not torch.isfinite(pred).all() or not torch.isfinite(target).all():
+            msg = "Spherical AMSE requires finite prediction and target fields"
+            raise ValueError(msg)
+        with torch.autocast(device_type=pred.device.type, enabled=False):
+            p = pred.float().squeeze(2).movedim(-1, -2)
+            t = target.detach().float().squeeze(2).movedim(-1, -2)
+            if p.shape[-2] == 0:
+                # Empty variable ranks must still join the backward collectives.
+                values = pred.float().sum(dim=3, keepdim=True)
+            else:
+                size = self.variables_per_checkpoint or p.shape[-2]
+                chunks = []
+                for pc, tc in zip(p.split(size, dim=-2), t.split(size, dim=-2), strict=True):
+                    if self.variables_per_checkpoint is not None and torch.is_grad_enabled():
+                        value = checkpoint(self._loss_fields, pc, tc, use_reentrant=False)
+                    else:
+                        value = self._loss_fields(pc, tc)
+                    chunks.append(value)
+                values = torch.cat(chunks, dim=-1).unsqueeze(2).unsqueeze(3)
+        if variable_sizes is not None:
+            values = gather_tensor(values, TensorDim.VARIABLE, variable_sizes, group)
+        values = _scale_global_scores(self, values, scaler_indices, without_scalers)
+        # Every rank now holds complete scores; another group reduction would double-count them.
+        return self.reduce(values, squash=squash, squash_mode=squash_mode, group=None)

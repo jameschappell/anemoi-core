@@ -9,7 +9,12 @@
 
 from .aggregate import TimeAggregateLossWrapper
 from .combined import CombinedLoss
+from .deterministic_wavelet import SphericalWaveletAMSELoss
 from .energy_score import EnergyScoreLoss
+from .ensemble_wavelet import SphericalWaveletJointEnergyScore
+from .ensemble_wavelet import SphericalWaveletPerScaleEnergyScore
+from .ensemble_wavelet import SphericalWaveletRieszEnergyScore
+from .ensemble_wavelet import WaveletEnergyScoreLoss
 from .graph_edge_crps import GraphEdgeCRPSLoss
 from .graph_edge_energy_score import GraphEdgeEnergyScoreLoss
 from .graph_energy_score import GraphEnergyScoreLoss
@@ -29,7 +34,6 @@ from .spectral import PowerSpectrumLoss
 from .spectral import SpectralAMSELoss
 from .spectral import SpectralCRPSLoss
 from .variable_mapper import LossVariableMapper
-from .wavelet import WaveletEnergyScoreLoss
 from .weighted_mse import WeightedMSELoss
 
 __all__ = [
@@ -53,6 +57,10 @@ __all__ = [
     "RMSELoss",
     "SpectralAMSELoss",
     "SpectralCRPSLoss",
+    "SphericalWaveletAMSELoss",
+    "SphericalWaveletJointEnergyScore",
+    "SphericalWaveletPerScaleEnergyScore",
+    "SphericalWaveletRieszEnergyScore",
     "TimeAggregateLossWrapper",
     "WaveletEnergyScoreLoss",
     "WeightedMSELoss",

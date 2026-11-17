@@ -7,6 +7,7 @@
 # nor does it submit to any jurisdiction.
 
 
+import math
 from enum import StrEnum
 from functools import partial
 from typing import Annotated
@@ -393,10 +394,13 @@ class GraphEdgeEnergyScoreLossSchema(GraphScoreLossSchema):
     fair: bool = True
 
 
-class WaveletEnergyScoreLossSchema(EnsembleScoreLossSchema):
-    """Energy score of the local structure at wavelet scales, see ``WaveletEnergyScoreLoss``."""
+class SphericalWaveletRieszEnergyScoreSchema(EnsembleScoreLossSchema):
+    """Energy score of local smoothed Riesz-structure descriptors."""
 
-    target_: Literal["anemoi.training.losses.WaveletEnergyScoreLoss"] = Field(..., alias="_target_")
+    target_: Literal[
+        "anemoi.training.losses.SphericalWaveletRieszEnergyScore",
+        "anemoi.training.losses.WaveletEnergyScoreLoss",
+    ] = Field(..., alias="_target_")
     transform: Literal["reduced_sht", "octahedral_sht", "regular_sht"]
     "Layout of the data grid; all use Gaussian latitudes."
     scale_weights: list[NonNegativeFloat]
@@ -427,13 +431,88 @@ class WaveletEnergyScoreLossSchema(EnsembleScoreLossSchema):
     @model_validator(mode="after")
     def check_scales_and_grid(self) -> Self:
         if not any(weight > 0.0 for weight in self.scale_weights):
-            msg = "WaveletEnergyScoreLoss needs at least one scale weight above 0."
+            msg = "SphericalWaveletRieszEnergyScore needs at least one scale weight above 0."
             raise ValueError(msg)
         needs = {"reduced_sht": "grid", "octahedral_sht": "nlat", "regular_sht": "nlat"}[self.transform]
         if getattr(self, needs) is None:
-            msg = f"WaveletEnergyScoreLoss with transform '{self.transform}' needs '{needs}'."
+            msg = f"SphericalWaveletRieszEnergyScore with transform '{self.transform}' needs '{needs}'."
             raise ValueError(msg)
         return self
+
+
+WaveletEnergyScoreLossSchema = SphericalWaveletRieszEnergyScoreSchema
+
+
+_SphericalWaveletWeight = Annotated[float, Field(ge=0.0, allow_inf_nan=False)]
+
+
+class SphericalWaveletSchema(EnsembleScoreLossSchema):
+    """Geometry and numerical options for global directional spherical scores."""
+
+    transform: Literal["octahedral_sht", "reduced_sht"] = "octahedral_sht"
+    nlat: int = Field(default=192, strict=True)
+    grid: Literal["n320", "N320"] | None = None
+    truncation: int | None = Field(default=None, ge=3, strict=True)
+    scale_weights: list[_SphericalWaveletWeight]
+    "One weight per dyadic scale from j=0; leading zeros set the complementary low-pass cutoff."
+    lowpass_weight: _SphericalWaveletWeight = 1.0
+    variables_per_checkpoint: int | None = Field(default=None, ge=1, strict=True)
+    ignore_nans: Literal[False] = False
+    no_autocast: Literal[True] = True
+
+    @model_validator(mode="after")
+    def check_grid_and_scales(self) -> Self:
+        if self.transform == "reduced_sht":
+            if self.grid is None:
+                msg = "reduced_sht requires grid, e.g. 'n320'"
+                raise ValueError(msg)
+            nlat = 640  # Both supported grid names denote N320.
+        else:
+            nlat = self.nlat
+            if nlat < 8 or nlat % 2:
+                msg = "nlat must be an even integer >= 8"
+                raise ValueError(msg)
+        truncation = nlat // 2 - 1 if self.truncation is None else self.truncation
+        if truncation > nlat - 2:
+            msg = "truncation must leave room for one gradient degree beyond it"
+            raise ValueError(msg)
+        count = math.ceil(math.log2(truncation)) + 1
+        if len(self.scale_weights) != count:
+            msg = f"scale_weights requires one weight per dyadic scale from j=0 ({count})"
+            raise ValueError(msg)
+        if not any(weight > 0.0 for weight in self.scale_weights):
+            msg = "scale_weights must contain at least one positive weight"
+            raise ValueError(msg)
+        return self
+
+
+class SphericalWaveletAMSELossSchema(SphericalWaveletSchema):
+    """Global directional AMSE, including complementary low-pass MSE."""
+
+    target_: Literal["anemoi.training.losses.SphericalWaveletAMSELoss"] = Field(..., alias="_target_")
+    eps: float = Field(default=1e-8, gt=0.0, allow_inf_nan=False)
+
+
+class SphericalWaveletEnergyScoreSchema(SphericalWaveletSchema):
+    """Feature weights and almost-fair scoring of directional embeddings."""
+
+    amp_weight: _SphericalWaveletWeight = 1.0
+    coh_weight: _SphericalWaveletWeight = 1.0
+    tau: float = Field(default=0.15, gt=0.0, allow_inf_nan=False)
+    alpha: float = Field(default=0.95, ge=0.0, le=1.0, allow_inf_nan=False)
+
+
+class SphericalWaveletJointEnergyScoreSchema(SphericalWaveletEnergyScoreSchema):
+    """A joint feature-space norm with scale weights inside the square root."""
+
+    target_: Literal["anemoi.training.losses.SphericalWaveletJointEnergyScore"] = Field(..., alias="_target_")
+
+
+class SphericalWaveletPerScaleEnergyScoreSchema(SphericalWaveletEnergyScoreSchema):
+    """A weighted sum of completed low-pass and per-band energy scores."""
+
+    target_: Literal["anemoi.training.losses.SphericalWaveletPerScaleEnergyScore"] = Field(..., alias="_target_")
+    lowpass_score_weight: _SphericalWaveletWeight = 1.0
 
 
 class MultiscaleConfigDiskSchema(BaseModel):
@@ -665,7 +744,11 @@ _LOSS_DISCRIMINATOR_TAGS = {
     "anemoi.training.losses.PowerSpectrumLoss": "spectral",
     "anemoi.training.losses.SpectralAMSELoss": "spectral",
     "anemoi.training.losses.HuberLoss": "huber",
-    "anemoi.training.losses.WaveletEnergyScoreLoss": "wavelet_energy_score",
+    "anemoi.training.losses.WaveletEnergyScoreLoss": "spherical_wavelet_riesz_energy_score",
+    "anemoi.training.losses.SphericalWaveletRieszEnergyScore": "spherical_wavelet_riesz_energy_score",
+    "anemoi.training.losses.SphericalWaveletAMSELoss": "spherical_wavelet_amse",
+    "anemoi.training.losses.SphericalWaveletJointEnergyScore": "spherical_wavelet_joint_energy_score",
+    "anemoi.training.losses.SphericalWaveletPerScaleEnergyScore": "spherical_wavelet_per_scale_energy_score",
     "anemoi.training.losses.aggregate.TimeAggregateLossWrapper": "time_aggregate",
 }
 
@@ -698,7 +781,10 @@ class CombinedLossSchema(BaseLossSchema):
             | Annotated[GraphVariogramScoreLossSchema, Tag("graph_variogram_score")]
             | Annotated[GraphEdgeCRPSLossSchema, Tag("graph_edge_crps")]
             | Annotated[GraphEdgeEnergyScoreLossSchema, Tag("graph_edge_energy_score")]
-            | Annotated[WaveletEnergyScoreLossSchema, Tag("wavelet_energy_score")]
+            | Annotated[SphericalWaveletRieszEnergyScoreSchema, Tag("spherical_wavelet_riesz_energy_score")]
+            | Annotated[SphericalWaveletAMSELossSchema, Tag("spherical_wavelet_amse")]
+            | Annotated[SphericalWaveletJointEnergyScoreSchema, Tag("spherical_wavelet_joint_energy_score")]
+            | Annotated[SphericalWaveletPerScaleEnergyScoreSchema, Tag("spherical_wavelet_per_scale_energy_score")]
             | Annotated[SpectralLossSchema, Tag("spectral")]
             | Annotated[MultiScaleLossSchema, Tag("multiscale")]
             | Annotated[TimeAggregateLossWrapperSchema, Tag("time_aggregate")],
@@ -759,7 +845,10 @@ LossSchemas = Annotated[
     | Annotated[GraphVariogramScoreLossSchema, Tag("graph_variogram_score")]
     | Annotated[GraphEdgeCRPSLossSchema, Tag("graph_edge_crps")]
     | Annotated[GraphEdgeEnergyScoreLossSchema, Tag("graph_edge_energy_score")]
-    | Annotated[WaveletEnergyScoreLossSchema, Tag("wavelet_energy_score")]
+    | Annotated[SphericalWaveletRieszEnergyScoreSchema, Tag("spherical_wavelet_riesz_energy_score")]
+    | Annotated[SphericalWaveletAMSELossSchema, Tag("spherical_wavelet_amse")]
+    | Annotated[SphericalWaveletJointEnergyScoreSchema, Tag("spherical_wavelet_joint_energy_score")]
+    | Annotated[SphericalWaveletPerScaleEnergyScoreSchema, Tag("spherical_wavelet_per_scale_energy_score")]
     | Annotated[SpectralLossSchema, Tag("spectral")]
     | Annotated[TimeAggregateLossWrapperSchema, Tag("time_aggregate")]
     | Annotated[MultiScaleLossSchema, Tag("multiscale")],

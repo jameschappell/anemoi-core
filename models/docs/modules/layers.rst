@@ -110,6 +110,53 @@ This environment variable controls the number of chunks used in the
    :no-undoc-members:
    :show-inheritance:
 
+********************
+ Spherical wavelets
+********************
+
+``SphericalWaveletTransform`` analyses complete native Gaussian-grid fields
+into scalar/spin directional channels and a complementary low-pass map.
+It shares the S2LET windows and spectral operators with the Riesz structure
+tensor. The directional loss functions are provided by anemoi-training.
+
+On the retained band-limited subspace, the complete scalar/spin analysis is
+a tight frame: its quadrature-weighted adjoint provides synthesis, with a
+``2*pi`` weight for the directional channels. Round-trip and energy tests
+include both channels, multiple low-pass cutoffs, and native octahedral and
+N320 grids. Reconstruction is limited to the retained harmonics and is
+subject to quadrature and floating-point error.
+
+Use ``channels, lowpass = transform(fields)`` followed by
+``reconstructed = transform.synthesis(channels, lowpass)``. Synthesis uses
+both scalar and spin channels, is differentiable, and works without an
+autograd pass during evaluation. Its ``inverse`` attribute remains the
+inverse spherical-harmonic transform, not the wavelet-synthesis method.
+
+For a standalone synthesis module, use ``InverseSphericalWaveletTransform``
+with the same geometry, truncation and ``J_min`` as the analysis module.
+It owns its operators and delegates to the same synthesis implementation:
+
+.. code-block:: python
+
+   from anemoi.models.layers.spherical_wavelets import InverseSphericalWaveletTransform
+   from anemoi.models.layers.spherical_wavelets import SphericalWaveletTransform
+
+   analysis = SphericalWaveletTransform(nlat=32, truncation=15, J_min=1)
+   synthesis = InverseSphericalWaveletTransform(nlat=32, truncation=15, J_min=1)
+   channels, lowpass = analysis(fields)
+   reconstructed = synthesis(channels, lowpass)
+
+For arbitrary grid fields, analysis followed by synthesis is a projection P
+onto the retained harmonics: ``P(P(fields))`` equals ``P(fields)`` up to
+numerical error. For arbitrary coefficient arrays, synthesis followed by
+analysis projects onto the consistent coefficient space rather than
+reproducing coefficient components outside the analysis range.
+
+.. automodule:: anemoi.models.layers.spherical_wavelets
+   :members: SphericalWaveletTransform, InverseSphericalWaveletTransform, SphericalGradient, RieszStructureTensor
+   :no-undoc-members:
+   :show-inheritance:
+
 *******
  Utils
 *******

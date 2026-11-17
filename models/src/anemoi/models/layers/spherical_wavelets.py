@@ -47,6 +47,8 @@ each point (its trace E), and how strongly and along which direction it lines up
 """
 
 import math
+from collections.abc import Sequence
+from typing import Literal
 
 import numpy as np
 import torch
@@ -59,6 +61,8 @@ from anemoi.models.layers.spectral_helpers import LEGENDRE_TABLES
 from anemoi.models.layers.spectral_helpers import InverseSphericalHarmonicTransform
 from anemoi.models.layers.spectral_helpers import SphericalHarmonicTransform
 from anemoi.models.layers.spectral_helpers import latitude_quadrature
+from anemoi.models.layers.spectral_transforms import octahedral_lons_per_lat
+from anemoi.models.layers.spectral_transforms import reduced_gaussian_lons_per_lat
 
 # The heat kernel is cut at this multiple of the smoothing degree Ls, where it has fallen below 4e-6.
 _HEAT_KERNEL_REACH = 5.0
@@ -356,3 +360,373 @@ class RieszStructureTensor(Module):
         """J_ee, J_nn and J_en ``[..., scale, 3, grid]`` of fields ``[..., grid]``, for the chosen scales in order."""
         coeffs = self.coefficients(x)
         return torch.stack([self.tensor(coeffs, k) for k in range(len(self.scales))], dim=-3)
+
+
+class SphericalWaveletTransform(Module):
+    """Steerable N=3 spherical-wavelet analysis on native Gaussian grids.
+
+    Let fhat[l,m] be the spherical-harmonic coefficients of a real field f,
+    retained through degree L = ``truncation``. The smooth S2LET step k(t) is
+    one for t <= 1/2 and zero for t >= 1. Selected dyadic band-pass windows
+    and their complementary low-pass window are::
+
+        kappa_j(l) = sqrt(k(l / 2**(j+1)) - k(l / 2**j))
+        phi(l) = sqrt(k(l / 2**J_min))
+        j = J_min, ..., ceil(log2(L))
+
+    Each band is supported on 2**(j-1) < l < 2**(j+1), cut at L.
+    The windows satisfy, at every retained degree::
+
+        phi(l)**2 + sum_j kappa_j(l)**2 = 1
+
+    Thus raising ``J_min`` moves omitted coarse-band content into the low pass
+    rather than discarding it. Degrees above L are not represented.
+
+    Let S_0 denote scalar harmonic synthesis and S_-2 spin-minus-two synthesis.
+    For each selected band, the two returned channels and the scaling map are::
+
+        U_j = S_0[kappa_j * eta_0 * fhat] / sqrt(2*pi)
+        V_j = S_-2[kappa_j * eta_-2 * fhat] / sqrt(2*pi)
+        s_f = S_0[phi * fhat]
+
+    Here ``eta_0`` is one at degrees zero and one and 1/sqrt(2) thereafter;
+    ``eta_-2`` is zero at degrees zero and one and 1/sqrt(2) thereafter.
+    Their squared weights sum to one: degrees supporting both channels split
+    their spectral weight equally, while the lowest degrees have no spin-two
+    component.
+
+    Spin synthesis is implemented with two successive spin-lowering
+    derivatives, denoted bar_eth, of a scalar synthesis::
+
+        S_-2[c] = bar_eth**2 S_0[r * c]
+        r(l) = 1 / sqrt((l-1)*l*(l+1)*(l+2))   for l >= 2
+        r(l) = 0                              for l < 2
+
+    The factor r removes the degree-dependent gain of the derivatives.
+    U_j is a real scalar band map, stored as complex, while V_j is a complex
+    spin-minus-two map encoding directional structure in the local tangent
+    frame. An oriented response at grid point p is obtained by steering::
+
+        w_j(p, gamma) = U_j(p) + exp(2i*gamma) * V_j(p)
+        gamma_o = 2*pi*o/5,   o = 0, ..., 4
+
+    Only orientation harmonics zero and two occur, giving azimuthal band-limit
+    N=3. Arbitrary angles therefore need only a linear combination of the
+    two channels, not another spherical transform. ``orientation_phases``
+    stores the combinations for the five sampled angles; these oriented
+    maps are not materialized by ``forward``.
+
+    The 1/sqrt(2*pi) channel normalization is paired with an orientation
+    integral, not an arithmetic mean. For squared coefficient magnitudes,
+    the sampled integral is exact::
+
+        integral_0^(2*pi) |w_j(p, gamma)|**2 dgamma
+            = (2*pi/5) * sum_o |w_j(p, gamma_o)|**2
+
+    Spatial integration uses ``area``: if ring r has Gaussian latitude
+    quadrature weight q_r and n_r equally spaced longitudes, every point on
+    that ring has normalized weight::
+
+        a[r,k] = (q_r / n_r) / sum_t q_t
+        sum_p a[p] = 1
+
+    These weights approximate spherical area averages. They are provided
+    separately rather than applied to the returned maps.
+
+    With exact harmonic transforms and quadrature, the complete analysis A is
+    a tight frame on fields band-limited through L. Writing ||f||_a for the
+    spatial norm weighted by ``area``, its energy identity is::
+
+        ||f||_a**2 = ||s_f||_a**2
+                     + 2*pi * sum_j (||U_j||_a**2 + ||V_j||_a**2)
+
+    The weighted adjoint A^* is therefore a synthesis left inverse:
+    A^* A f = f on that subspace. Its coefficient-space inner product includes
+    both spatial quadrature and the 2*pi channel weight. The representation
+    is redundant, so this is not a one-to-one inverse for arbitrary coefficient
+    arrays. Fields outside the retained subspace reconstruct only their
+    retained-harmonic projection. Native-grid quadrature and floating-point
+    arithmetic make these numerical, rather than bitwise, identities.
+
+    ``synthesis(channels, lowpass)`` applies this weighted adjoint using explicit
+    harmonic operations. The ``inverse`` attribute remains scalar harmonic
+    synthesis, not the inverse of ``forward``. The field-space projection
+    P = synthesis o forward is idempotent up to numerical error: P(P(f)) = P(f).
+
+    Real float32 inputs ``[..., grid]`` contain complete north-to-south
+    Gaussian rings, with longitude zero first on each ring. Analysis returns
+    complex64 channels ``[..., scales, 2, grid]`` in (U_j, V_j) order and a
+    real float32 scaling map ``[..., grid]``. Scales run coarse to fine.
+    Amplitude, coherence, and loss-specific distances are constructed by
+    callers; analysis and synthesis operate on the full linear coefficients.
+
+    Parameters
+    ----------
+    transform : {"octahedral_sht", "reduced_sht"}
+        Native Gaussian grid layout.
+    nlat : int
+        Even number of latitude rings for the octahedral grid. Default 192 (O96).
+    grid : str, optional
+        Reduced Gaussian grid name, currently "n320".
+    truncation : int, optional
+        Highest retained degree, at least 3. Defaults to half the ring count minus one.
+    J_min : int
+        First selected dyadic scale, between 0 and ceil(log2(truncation)). Default 4.
+        Directional losses infer this cutoff from their full scale-weight lists.
+    """
+
+    def __init__(
+        self,
+        *,
+        transform: Literal["octahedral_sht", "reduced_sht"] = "octahedral_sht",
+        nlat: int = 192,
+        grid: str | None = None,
+        truncation: int | None = None,
+        J_min: int = 4,
+    ) -> None:
+        super().__init__()
+        if transform == "octahedral_sht":
+            if isinstance(nlat, bool) or not isinstance(nlat, int) or nlat < 8 or nlat % 2:
+                msg = "nlat must be an even integer >= 8"
+                raise ValueError(msg)
+            lengths = octahedral_lons_per_lat(nlat)
+        elif transform == "reduced_sht":
+            if grid is None:
+                msg = "reduced_sht requires grid, e.g. 'n320'"
+                raise ValueError(msg)
+            lengths = reduced_gaussian_lons_per_lat(grid)
+        else:
+            msg = f"Unsupported transform {transform!r}; use octahedral_sht or reduced_sht"
+            raise ValueError(msg)
+        truncation = len(lengths) // 2 - 1 if truncation is None else truncation
+        if isinstance(truncation, bool) or not isinstance(truncation, int) or truncation < 3:
+            msg = "truncation must be an integer >= 3"
+            raise ValueError(msg)
+        j_max = math.ceil(math.log2(truncation))
+        if isinstance(J_min, bool) or not isinstance(J_min, int) or not 0 <= J_min <= j_max:
+            msg = f"J_min must be an integer between 0 and {j_max}"
+            raise ValueError(msg)
+        self.scales = tuple(range(J_min, j_max + 1))
+        kernels = torch.from_numpy(wavelet_kernels(truncation)[list(self.scales)])
+        ell = np.arange(truncation + 1, dtype=np.float64)
+        phi = torch.from_numpy(np.sqrt(s2let_step(ell / 2.0**J_min)))
+        self.truncation = truncation
+        self.J_min = J_min
+        self.sht = SphericalHarmonicTransform(lengths, truncation)
+        self.inverse = InverseSphericalHarmonicTransform(lengths, truncation)
+        self.gradient = SphericalGradient(lengths, truncation)
+        self._gradient_sht = SphericalHarmonicTransform(lengths, truncation + 1)
+        self._register_grid_buffers(lengths)
+        self._register_spectral_buffers(truncation, kernels, phi)
+        self._register_orientation_buffers()
+        self._register_cached_operators()
+
+    def _register_grid_buffers(self, lengths: Sequence[int]) -> None:
+        """Expand ring geometry into normalized pointwise integration weights."""
+        theta, quadrature = latitude_quadrature(len(lengths), "legendre-gauss")
+        count = torch.tensor(lengths, dtype=torch.int64)
+        theta = torch.repeat_interleave(torch.from_numpy(theta.copy()), count)
+        area = torch.repeat_interleave(torch.from_numpy(quadrature) / count, count)
+        self.n_grid_points = sum(lengths)
+        area = area / area.sum()
+        sin_theta = theta.sin()
+        for name, value in {
+            "area": area,
+            "sin_theta": sin_theta,
+            "cot_theta": theta.cos() / sin_theta,
+        }.items():
+            self.register_buffer(name, value.float())
+
+    def _register_spectral_buffers(self, truncation: int, kernels: Tensor, phi: Tensor) -> None:
+        """Register windows and normalized scalar/spin channel weights."""
+        ell = torch.arange(truncation + 1, dtype=torch.float64)
+        normalisation = torch.zeros_like(ell)
+        # Undo two spin-lowering derivatives; degrees zero and one have no spin-two component.
+        normalisation[2:] = ((ell[2:] - 1) * ell[2:] * (ell[2:] + 1) * (ell[2:] + 2)).rsqrt()
+        eta = torch.ones(2, truncation + 1, dtype=torch.float64)
+        eta[:, 2:] = 1 / math.sqrt(2)
+        eta[1, :2] = 0
+        for name, value in {
+            "kernels": kernels,
+            "phi": phi,
+            "ell": ell,
+            "orders": ell.clone(),
+            "laplacian_multiplier": -ell * (ell + 1),
+            "spin_normalisation": normalisation,
+            "eta": eta,
+        }.items():
+            self.register_buffer(name, value.float())
+
+    def _register_orientation_buffers(self) -> None:
+        """Register complex phases without losing imaginary parts on ``.float()``."""
+        angles = 2 * math.pi * torch.arange(5, dtype=torch.float64) / 5
+        phase_angles = (angles[:, None] * torch.tensor([0.0, 2.0], dtype=torch.float64)).float()
+        phases = torch.polar(torch.ones_like(phase_angles), phase_angles)
+        self.register_buffer("orientation_phases", phases, persistent=False)
+        self.register_buffer("orientation_phases_conj", phases.conj(), persistent=False)
+        self.wavelet_normalisation = math.sqrt(2 * math.pi)
+
+    def _register_cached_operators(self) -> None:
+        """Cache derived constants as non-persistent, device-following buffers."""
+        self.register_buffer(
+            "longitude_multiplier",
+            torch.complex(torch.zeros_like(self.orders), self.orders),
+            persistent=False,
+        )
+        self.register_buffer("inverse_sin_theta", self.sin_theta.reciprocal(), persistent=False)
+        self.register_buffer("complex_area", self.area.to(torch.complex64), persistent=False)
+
+    def _spin_synthesis(self, coefficients: Tensor) -> Tensor:
+        """Synthesize the spin-minus-two channel from coefficients ``[..., l, m]``."""
+        a = coefficients * self.spin_normalisation[:, None]
+        phi = a * self.longitude_multiplier
+        gradients = self.gradient(torch.stack((a, phi), dim=-3))
+        # Theta increases southward, opposite to the upstream north gradient.
+        dtheta = -gradients[..., 0, 1, :]
+        dtheta_phi = -gradients[..., 1, 1, :]
+        east = gradients[..., 0, 0, :]
+        east_phi = gradients[..., 1, 0, :]
+        laplacian = self.inverse(a * self.laplacian_multiplier[:, None])
+        real = laplacian - 2 * self.cot_theta * dtheta - 2 * east_phi * self.inverse_sin_theta
+        imag = -2 * dtheta_phi * self.inverse_sin_theta + 2 * self.cot_theta * east
+        return torch.complex(real, imag)
+
+    def _gradient_adjoint(self, fields: Tensor) -> Tensor:
+        """Weighted adjoint of the east/north gradient, returning scalar harmonic coefficients."""
+        n = self.truncation + 1
+        east, north = self._gradient_sht(fields / self.gradient.sin_colat.to(fields.dtype)).unbind(-3)
+        result = -east[..., :n, :n] * self.longitude_multiplier
+        # Transpose the two degree shifts in SphericalGradient.forward.
+        result = result - north[..., 1 : n + 1, :n] * self.gradient.from_below[1 : n + 1, :n].to(fields.dtype)
+        return result - F.pad(
+            north[..., : n - 1, :n] * self.gradient.from_above[: n - 1, :n].to(fields.dtype),
+            (0, 0, 1, 0),
+        )
+
+    def _spin_analysis(self, fields: Tensor) -> Tensor:
+        """Weighted adjoint of spin-minus-two synthesis for a real scalar source field."""
+        real, imag = fields.real, fields.imag
+        scalar_probe = torch.stack((2 * self.cot_theta * imag, 2 * self.cot_theta * real), dim=-2)
+        longitude_probe = torch.stack(
+            (-2 * self.inverse_sin_theta * real, 2 * self.inverse_sin_theta * imag),
+            dim=-2,
+        )
+        gradients = self._gradient_adjoint(torch.stack((scalar_probe, longitude_probe), dim=-3))
+        coefficients = (
+            self.sht(real) * self.laplacian_multiplier[:, None]
+            + gradients[..., 0, :, :]
+            - self.longitude_multiplier * gradients[..., 1, :, :]
+        )
+        return coefficients * self.spin_normalisation[:, None]
+
+    def _analysis(self, fields: Tensor) -> tuple[Tensor, Tensor]:
+        """Return directional channels and the complementary scaling analysis map."""
+        coefficients = self.sht(fields)
+        bands = coefficients.unsqueeze(-3) * self.kernels[..., None]
+        # Paired with the loss's 2*pi/5 orientation integral, not an arithmetic mean.
+        scalar = self.inverse(bands * self.eta[0, :, None]) / self.wavelet_normalisation
+        spin = self._spin_synthesis(bands * self.eta[1, :, None]) / self.wavelet_normalisation
+        channels = torch.stack((torch.complex(scalar, torch.zeros_like(scalar)), spin), dim=-2)
+        return channels, self.inverse(coefficients * self.phi[:, None])
+
+    def forward(self, fields: Tensor) -> tuple[Tensor, Tensor]:
+        """Analyse real float32 fields ``[..., grid]`` into channels and a scaling map."""
+        return self._analysis(fields)
+
+    def synthesis(self, channels: Tensor, lowpass: Tensor) -> Tensor:
+        """Synthesize a real field ``[..., grid]`` from directional channels and a scaling map.
+
+        Apply the quadrature-weighted adjoint of ``forward`` using both scalar
+        and spin-minus-two channels. No autograd pass is needed for evaluation;
+        the harmonic operations remain differentiable with respect to the inputs.
+
+        For coefficients returned by ``forward``, this reconstructs the retained
+        harmonic projection of the original field. Repeated analysis/synthesis
+        is idempotent up to quadrature and floating-point error, not bitwise.
+        Arbitrary coefficient arrays need not be reproduced by re-analysis
+        because the representation is redundant. The scalar channel's imaginary
+        part is ignored: scalar analysis always produces a real map.
+
+        Parameters
+        ----------
+        channels : Tensor
+            Complex scalar/spin maps ``[..., scales, 2, grid]`` from ``forward``.
+        lowpass : Tensor
+            Real scaling map ``[..., grid]`` with matching leading dimensions,
+            device and real precision. Use float32/complex64 or float64/complex128.
+
+        Returns
+        -------
+        Tensor
+            Reconstructed real field with the shape and dtype of ``lowpass``.
+        """
+        if lowpass.ndim < 1 or lowpass.shape[-1] != self.n_grid_points:
+            msg = f"lowpass must have shape [..., {self.n_grid_points}], got {tuple(lowpass.shape)}"
+            raise ValueError(msg)
+        expected = (*lowpass.shape[:-1], len(self.scales), 2, self.n_grid_points)
+        if channels.shape != expected:
+            msg = f"channels must have shape {expected}, got {tuple(channels.shape)}"
+            raise ValueError(msg)
+        if (channels.dtype, lowpass.dtype) not in (
+            (torch.complex64, torch.float32),
+            (torch.complex128, torch.float64),
+        ):
+            msg = "synthesis requires matching float32/complex64 or float64/complex128 inputs"
+            raise TypeError(msg)
+        if channels.device != lowpass.device or lowpass.device != self.phi.device:
+            msg = "channels, lowpass and the transform must be on the same device"
+            raise ValueError(msg)
+        scalar, spin = channels.unbind(-2)
+        coefficients = self.sht(scalar.real) * self.eta[0, :, None] + self._spin_analysis(spin) * self.eta[1, :, None]
+        coefficients = self.wavelet_normalisation * (coefficients * self.kernels[..., None]).sum(-3)
+        coefficients = coefficients + self.sht(lowpass) * self.phi[:, None]
+        return self.inverse(coefficients)
+
+
+class InverseSphericalWaveletTransform(Module):
+    """Standalone synthesis of native-grid directional spherical-wavelet coefficients.
+
+    Construct with the same geometry, truncation and ``J_min`` as the forward
+    ``SphericalWaveletTransform``. This module owns its transform operators and
+    delegates to ``SphericalWaveletTransform.synthesis``, so both interfaces use
+    the same scalar/spin weighted adjoint without duplicating synthesis logic.
+
+    ``forward(channels, lowpass)`` reconstructs the retained harmonic projection,
+    not frequencies discarded by truncation. Synthesis remains differentiable
+    and works under ``torch.no_grad()``.
+
+    Parameters
+    ----------
+    transform : {"octahedral_sht", "reduced_sht"}
+        Native Gaussian grid layout.
+    nlat : int
+        Even octahedral latitude count. Default 192 (O96).
+    grid : str, optional
+        Reduced Gaussian grid name, currently "n320".
+    truncation : int, optional
+        Highest retained degree. Defaults to half the ring count minus one.
+    J_min : int
+        First selected dyadic scale. Must match the forward transform. Default 4.
+    """
+
+    def __init__(
+        self,
+        *,
+        transform: Literal["octahedral_sht", "reduced_sht"] = "octahedral_sht",
+        nlat: int = 192,
+        grid: str | None = None,
+        truncation: int | None = None,
+        J_min: int = 4,
+    ) -> None:
+        super().__init__()
+        self.transform = SphericalWaveletTransform(
+            transform=transform,
+            nlat=nlat,
+            grid=grid,
+            truncation=truncation,
+            J_min=J_min,
+        )
+
+    def forward(self, channels: Tensor, lowpass: Tensor) -> Tensor:
+        """Synthesize fields ``[..., grid]`` from directional channels and a matching low-pass map."""
+        return self.transform.synthesis(channels, lowpass)

@@ -24,9 +24,11 @@ from torch.utils.checkpoint import checkpoint
 from anemoi.models.layers.spectral_helpers import InverseSphericalHarmonicTransform
 from anemoi.models.layers.spectral_transforms import octahedral_lons_per_lat
 from anemoi.models.utils.compile import mark_for_compilation
+from anemoi.training.losses import SphericalWaveletRieszEnergyScore
 from anemoi.training.losses import WaveletEnergyScoreLoss
 from anemoi.training.losses import get_loss_function
 from anemoi.training.schemas.training import LossSchemas
+from anemoi.training.schemas.training import SphericalWaveletRieszEnergyScoreSchema
 from anemoi.training.schemas.training import WaveletEnergyScoreLossSchema
 from anemoi.training.utils.enums import TensorDim
 
@@ -53,13 +55,13 @@ def make_inputs(members: int = 3, seed: int = 0) -> tuple[torch.Tensor, torch.Te
     return pred, target
 
 
-def make_loss(**kwargs) -> WaveletEnergyScoreLoss:
+def make_loss(**kwargs) -> SphericalWaveletRieszEnergyScore:
     kwargs.setdefault("scale_weights", WEIGHTS)
     kwargs.setdefault("nlat", NLAT)
-    return WaveletEnergyScoreLoss(transform="octahedral_sht", smoothing_octaves=2, **kwargs)
+    return SphericalWaveletRieszEnergyScore(transform="octahedral_sht", smoothing_octaves=2, **kwargs)
 
 
-def reference_scores(loss: WaveletEnergyScoreLoss, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+def reference_scores(loss: SphericalWaveletRieszEnergyScore, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
     """The weighted energy scores [variable, grid], written out over all ordered pairs of distinct members."""
     structure = loss.structure
     members = pred[0, 0].movedim(-1, 0)  # [variable, member, grid]
@@ -205,7 +207,7 @@ def test_checkpoints_give_the_same_loss_and_gradients(
     mocker: MockerFixture,
 ) -> None:
     """Two scales and three variables: one checkpoint per group of each scale, each run again by the backward pass."""
-    checkpoint_spy = mocker.patch("anemoi.training.losses.wavelet.checkpoint", wraps=checkpoint)
+    checkpoint_spy = mocker.patch("anemoi.training.losses.ensemble_wavelet.checkpoint", wraps=checkpoint)
     pred, target = make_inputs_with_variables(3)
     plain_pred = pred.clone().requires_grad_()
     plain = make_loss()(plain_pred, target, squash=False)
@@ -239,7 +241,14 @@ def test_rejects_an_empty_group_of_variables() -> None:
         make_loss(variables_per_checkpoint=0)
 
 
-def test_compile_config_compiles_the_grid_point_work(mocker: MockerFixture) -> None:
+@pytest.mark.parametrize(
+    "target",
+    [
+        "anemoi.training.losses.SphericalWaveletRieszEnergyScore",
+        "anemoi.training.losses.WaveletEnergyScoreLoss",
+    ],
+)
+def test_compile_config_compiles_the_grid_point_work(mocker: MockerFixture, target: str) -> None:
     mocker.patch("anemoi.models.utils.compile._meets_library_versions_for_compile", return_value=True)
     compiled = []
 
@@ -247,7 +256,7 @@ def test_compile_config_compiles_the_grid_point_work(mocker: MockerFixture) -> N
         compiled.append(mocker.Mock(side_effect=kernel))
         return compiled[-1]
 
-    compile_mock = mocker.patch("anemoi.training.losses.wavelet.torch.compile", side_effect=fake_compile)
+    compile_mock = mocker.patch("anemoi.training.losses.ensemble_wavelet.torch.compile", side_effect=fake_compile)
     loss = make_loss()
     kernels = [loss._products, loss._score_from_smoothed]
     model = torch.nn.Module()
@@ -255,7 +264,7 @@ def test_compile_config_compiles_the_grid_point_work(mocker: MockerFixture) -> N
 
     mark_for_compilation(
         model,
-        OmegaConf.create([{"module": "anemoi.training.losses.WaveletEnergyScoreLoss", "options": {"dynamic": False}}]),
+        OmegaConf.create([{"module": target, "options": {"dynamic": False}}]),
     )
 
     assert [call.args[0] for call in compile_mock.call_args_list] == kernels
@@ -291,9 +300,40 @@ def test_compiled_kernels_give_the_same_loss_and_gradients(settings: dict) -> No
     torch.testing.assert_close(compiled_pred.grad, plain_pred.grad, rtol=1e-3, atol=1e-5)
 
 
-def test_builds_from_a_validated_config() -> None:
+@pytest.mark.parametrize(
+    "target",
+    [
+        "anemoi.training.losses.wavelet.WaveletEnergyScoreLoss",
+        "anemoi.training.losses.ensemble_wavelet.WaveletEnergyScoreLoss",
+        "anemoi.training.losses.ensemble_wavelet.SphericalWaveletRieszEnergyScore",
+    ],
+)
+def test_original_and_renamed_module_targets(target: str) -> None:
+    loss = get_loss_function(
+        DictConfig(
+            {
+                "_target_": target,
+                "transform": "octahedral_sht",
+                "nlat": NLAT,
+                "scale_weights": WEIGHTS,
+                "smoothing_octaves": 2,
+            },
+        ),
+    )
+    pred, target_fields = make_inputs()
+    torch.testing.assert_close(loss(pred, target_fields), make_loss()(pred, target_fields))
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "anemoi.training.losses.SphericalWaveletRieszEnergyScore",
+        "anemoi.training.losses.WaveletEnergyScoreLoss",
+    ],
+)
+def test_builds_from_a_validated_config(target: str) -> None:
     config = {
-        "_target_": "anemoi.training.losses.WaveletEnergyScoreLoss",
+        "_target_": target,
         "transform": "octahedral_sht",
         "nlat": NLAT,
         "scale_weights": WEIGHTS,
@@ -303,12 +343,40 @@ def test_builds_from_a_validated_config() -> None:
         "scalers": [],
     }
     assert isinstance(TypeAdapter(LossSchemas).validate_python(config), WaveletEnergyScoreLossSchema)
+    validated = TypeAdapter(LossSchemas).validate_python(config)
+    assert isinstance(validated, SphericalWaveletRieszEnergyScoreSchema)
+    assert validated.model_dump(by_alias=True)["_target_"] == target
     loss = get_loss_function(DictConfig(config))
     assert isinstance(loss, WaveletEnergyScoreLoss)
     assert loss.checkpoint_scales
     assert loss.variables_per_checkpoint == 8
     pred, target = make_inputs()
     assert torch.isfinite(loss(pred, target))
+
+
+def test_canonical_and_legacy_configs_in_combined_loss() -> None:
+    config = {
+        "_target_": "anemoi.training.losses.combined.CombinedLoss",
+        "losses": [
+            {
+                "_target_": target,
+                "transform": "octahedral_sht",
+                "nlat": NLAT,
+                "scale_weights": WEIGHTS,
+                "smoothing_octaves": 2,
+                "scalers": [],
+            }
+            for target in (
+                "anemoi.training.losses.SphericalWaveletRieszEnergyScore",
+                "anemoi.training.losses.WaveletEnergyScoreLoss",
+            )
+        ],
+        "loss_weights": [0.25, 0.75],
+    }
+    validated = TypeAdapter(LossSchemas).validate_python(config)
+    combined = get_loss_function(OmegaConf.create(validated.model_dump(by_alias=True)))
+    pred, target = make_inputs()
+    torch.testing.assert_close(combined(pred, target), make_loss()(pred, target))
 
 
 @pytest.mark.parametrize(
