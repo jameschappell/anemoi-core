@@ -295,6 +295,40 @@ def test_spin_synthesis_gives_the_goldberg_spin_minus_two_harmonics() -> None:
         torch.testing.assert_close(actual, expected.to(torch.complex64), rtol=0, atol=1e-5)
 
 
+def test_orientation_maps_are_the_phases_applied_to_the_channels() -> None:
+    """The real arithmetic of ``orientation_maps`` is ``orientation_phases`` applied to the channels."""
+    transform = ComplexDirectionalSphericalWaveletTransform(nlat=16, truncation=7, J_min=1)
+    generator = torch.Generator().manual_seed(3)
+    channels = torch.randn(2, 4, 2, transform.n_grid_points, dtype=torch.complex64, generator=generator)
+    expected = torch.einsum("...cp,oc->...op", channels, transform.orientation_phases)
+    real, imaginary = transform.orientation_maps(channels)
+    torch.testing.assert_close(torch.complex(real, imaginary), expected, rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.parametrize("size", [4, 9, 15])
+def test_synthesis_of_leading_coefficients_matches_zero_padding(size: int) -> None:
+    """Each scale is synthesised from the leading ``size`` degrees and orders only, as zeros above add nothing."""
+    transform = ComplexDirectionalSphericalWaveletTransform(nlat=32, truncation=15, J_min=1)
+    generator = torch.Generator().manual_seed(5)
+    coefficients = torch.randn(2, 16, 16, dtype=torch.complex64, generator=generator).tril()
+    coefficients[..., 0] = coefficients[..., 0].real
+    scalar, spin = transform._synthesis(coefficients[..., :size, :size], coefficients[..., :size, :size])
+    padded = torch.zeros_like(coefficients)
+    padded[..., :size, :size] = coefficients[..., :size, :size]
+    torch.testing.assert_close(scalar, transform.inverse(padded), rtol=0, atol=1e-5)
+    torch.testing.assert_close(spin, transform._spin_synthesis(padded), rtol=0, atol=1e-5)
+
+
+@pytest.mark.parametrize("j_min", [0, 1, 3])
+def test_the_leading_coefficients_hold_each_band_and_the_low_pass(j_min: int) -> None:
+    transform = ComplexDirectionalSphericalWaveletTransform(nlat=32, truncation=15, J_min=j_min)
+    assert transform.phi[transform.lowpass_size :].count_nonzero() == 0
+    for k, top in enumerate(transform.tops):
+        assert transform.kernels[k, top + 1 :].count_nonzero() == 0
+        assert transform.kernels[k, top] > 0 or top == transform.truncation
+    assert transform.tops == [min(15, 2 ** (j + 1) - 1) for j in transform.scales]
+
+
 @pytest.mark.parametrize(("latitude", "longitude"), [(0.0, 0.0), (0.6, 2.0), (-0.5, 4.0)])
 @pytest.mark.parametrize("angle", [0.0, 0.5, 1.0, 2.0, -1.2])
 def test_a_local_plane_wave_has_a_spin_channel_set_by_the_direction_of_its_gradient(

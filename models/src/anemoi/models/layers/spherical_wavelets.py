@@ -189,6 +189,17 @@ class SphericalGradient(Module):
         self.register_buffer("from_above", torch.from_numpy(-(ell + 2) * eps_above), persistent=False)
         self.register_buffer("zonal_wavenumber", torch.arange(truncation + 1, dtype=torch.float64), persistent=False)
 
+    def north_coefficients(self, coeffs: Tensor) -> Tensor:
+        """Coefficients ``[..., n + 1, n]`` of sin(colatitude) times the north derivative of ``[..., n, n]``."""
+        n = coeffs.shape[-1]
+        real_dtype = coeffs.real.dtype
+        padded = F.pad(coeffs, (0, 0, 1, 2))  # one zero row above, two below
+        below = padded[..., 0 : n + 1, :]
+        above = padded[..., 2 : n + 3, :]
+        return -(
+            self.from_below[: n + 1, :n].to(real_dtype) * below + self.from_above[: n + 1, :n].to(real_dtype) * above
+        )
+
     def forward(self, coeffs: Tensor) -> Tensor:
         """East and north gradient ``[..., 2, grid]`` of the field with coefficients ``[..., n, n]``.
 
@@ -199,17 +210,10 @@ class SphericalGradient(Module):
             raise ValueError(
                 f"Expected square coefficients of size at most {self.truncation + 1}, got {tuple(coeffs.shape[-2:])}."
             )
-        real_dtype = coeffs.real.dtype
         # Coefficients of sin(colatitude) times the east and north derivatives. North reaches one degree further.
-        east = coeffs * (1j * self.zonal_wavenumber[:n].to(real_dtype))
-        padded = F.pad(coeffs, (0, 0, 1, 2))  # one zero row above, two below
-        below = padded[..., 0 : n + 1, :]
-        above = padded[..., 2 : n + 3, :]
-        north = -(
-            self.from_below[: n + 1, :n].to(real_dtype) * below + self.from_above[: n + 1, :n].to(real_dtype) * above
-        )
-        components = torch.stack([F.pad(east, (0, 0, 0, 1)), north], dim=-3)
-        return self.inverse(components) / self.sin_colat.to(real_dtype)
+        east = coeffs * (1j * self.zonal_wavenumber[:n].to(coeffs.real.dtype))
+        components = torch.stack([F.pad(east, (0, 0, 0, 1)), self.north_coefficients(coeffs)], dim=-3)
+        return self.inverse(components) / self.sin_colat.to(coeffs.real.dtype)
 
 
 def _check_room_for_products(lons_per_lat: list[int], tops: list[int], smoothing_tops: list[int]) -> None:
@@ -559,6 +563,10 @@ class ComplexDirectionalSphericalWaveletTransform(Module):
         phi = torch.from_numpy(np.sqrt(s2let_step(ell / 2.0**J_min)))
         self.truncation = truncation
         self.J_min = J_min
+        # Each band is zero above its top degree, and the low pass above 2**J_min - 1, so each needs only the
+        # leading part of the coefficients.
+        self.tops = [scale_degree_ranges(truncation)[j][1] for j in self.scales]
+        self.lowpass_size = min(truncation + 1, 2**J_min)
         self.sht = SphericalHarmonicTransform(lengths, truncation)
         self.inverse = InverseSphericalHarmonicTransform(lengths, truncation)
         self.gradient = SphericalGradient(lengths, truncation)
@@ -570,13 +578,21 @@ class ComplexDirectionalSphericalWaveletTransform(Module):
 
     def _register_grid_buffers(self, lengths: Sequence[int]) -> None:
         """Expand ring geometry into normalized pointwise integration weights."""
-        theta, quadrature = latitude_quadrature(len(lengths), "legendre-gauss")
+        ring_colatitude, quadrature = latitude_quadrature(len(lengths), "legendre-gauss")
         count = torch.tensor(lengths, dtype=torch.int64)
-        theta = torch.repeat_interleave(torch.from_numpy(theta.copy()), count)
+        theta = torch.repeat_interleave(torch.from_numpy(ring_colatitude.copy()), count)
         area = torch.repeat_interleave(torch.from_numpy(quadrature) / count, count)
         self.n_grid_points = sum(lengths)
         area = area / area.sum()
         sin_theta = theta.sin()
+        # The spin synthesis applies these on the rings, before their inverse FFT.
+        ring_theta = torch.from_numpy(ring_colatitude.copy())
+        self.register_buffer(
+            "ring_cot_over_sin", (ring_theta.cos() / ring_theta.sin().square())[:, None].float(), persistent=False
+        )
+        self.register_buffer(
+            "ring_inverse_sin_squared", ring_theta.sin().square().reciprocal()[:, None].float(), persistent=False
+        )
         for name, value in {
             "area": area,
             "sin_theta": sin_theta,
@@ -611,6 +627,9 @@ class ComplexDirectionalSphericalWaveletTransform(Module):
         phases = torch.polar(torch.ones_like(phase_angles), phase_angles)
         self.register_buffer("orientation_phases", phases, persistent=False)
         self.register_buffer("orientation_phases_conj", phases.conj(), persistent=False)
+        # Phase of the spin channel at each orientation, as real numbers for orientation_maps.
+        self.register_buffer("orientation_cos", phase_angles[:, 1, None].cos(), persistent=False)
+        self.register_buffer("orientation_sin", phase_angles[:, 1, None].sin(), persistent=False)
         self.wavelet_normalisation = math.sqrt(2 * math.pi)
 
     def _register_cached_operators(self) -> None:
@@ -623,20 +642,66 @@ class ComplexDirectionalSphericalWaveletTransform(Module):
         self.register_buffer("inverse_sin_theta", self.sin_theta.reciprocal(), persistent=False)
         self.register_buffer("complex_area", self.area.to(torch.complex64), persistent=False)
 
+    def _synthesis(self, scalar: Tensor | None, spin: Tensor) -> tuple[Tensor | None, Tensor]:
+        """Scalar synthesis of ``scalar`` (if given) and spin-minus-two synthesis of ``spin``, both ``[..., n, n]``.
+
+        Let a be ``spin`` times r, f its scalar synthesis, N the synthesis of sin(colatitude) times the north
+        derivative of f, and m the zonal wavenumber. Then, with the latitude factors on each ring,
+
+            real part      = laplacian(f) + 2 (cot / sin) N + 2 m^2 f / sin^2
+            imaginary part = i m (2 N / sin^2 + 2 (cot / sin) f)
+
+        This is the spin synthesis written out in terms of the east and north derivatives of f and of i m f. The
+        latitude factors act on rings and m on orders, so both are applied to the Fourier coefficients of the rings,
+        after the Legendre transform. Three Legendre transforms (f, its Laplacian and N, plus one for ``scalar``)
+        and one inverse ring FFT for each part then replace the gradients of f and of i m f, which need twice as
+        many of both.
+        """
+        n = spin.shape[-1]
+        dtype = spin.real.dtype
+        a = spin * self.spin_normalisation[:n, None]
+        fields = [a, a * self.laplacian_multiplier[:n, None]]
+        if scalar is not None:
+            fields.insert(0, scalar)
+        gradient = self.gradient
+        rings = gradient.inverse.legendre(torch.stack(fields, dim=-3))
+        # N reaches one degree further than f. The order n it adds is empty.
+        north = gradient.inverse.legendre(gradient.north_coefficients(a))[..., :n]
+        *scalar_rings, f, laplacian = rings.unbind(-3)
+        m = self.orders[:n].to(dtype)
+        cot_over_sin, inverse_sin_squared = self.ring_cot_over_sin.to(dtype), self.ring_inverse_sin_squared.to(dtype)
+        # N is the north derivative, and the spin synthesis uses the one towards the south, which has the opposite sign.
+        real = laplacian + 2 * cot_over_sin * north + 2 * m.square() * inverse_sin_squared * f
+        imag = 1j * m * (2 * inverse_sin_squared * north + 2 * cot_over_sin * f)
+        maps = gradient.inverse.irfft_rings(torch.stack([*scalar_rings, real, imag], dim=-3)).unbind(-2)
+        return (maps[0] if scalar is not None else None), torch.complex(maps[-2], maps[-1])
+
+    def orientation_maps(self, channels: Tensor) -> tuple[Tensor, Tensor]:
+        """Real and imaginary parts ``[..., orientations, grid]`` of the oriented maps of channels ``[..., 2, grid]``.
+
+        This is ``orientation_phases`` applied to the channels, in real arithmetic. Compilers handle that better than
+        complex numbers, and the result is the same.
+        """
+        u, v = torch.view_as_real(channels).unbind(-3)  # [..., grid, real/imaginary]
+        u_re, u_im, v_re, v_im = (x.unsqueeze(-2) for x in (u[..., 0], u[..., 1], v[..., 0], v[..., 1]))
+        cos, sin = self.orientation_cos.to(u_re.dtype), self.orientation_sin.to(u_re.dtype)
+        return u_re + cos * v_re - sin * v_im, u_im + cos * v_im + sin * v_re
+
     def _spin_synthesis(self, coefficients: Tensor) -> Tensor:
-        """Synthesize the spin-minus-two channel from coefficients ``[..., l, m]``."""
-        a = coefficients * self.spin_normalisation[:, None]
-        phi = a * self.longitude_multiplier
-        gradients = self.gradient(torch.stack((a, phi), dim=-3))
-        # Theta increases southward, opposite to the upstream north gradient.
-        dtheta = -gradients[..., 0, 1, :]
-        dtheta_phi = -gradients[..., 1, 1, :]
-        east = gradients[..., 0, 0, :]
-        east_phi = gradients[..., 1, 0, :]
-        laplacian = self.inverse(a * self.laplacian_multiplier[:, None])
-        real = laplacian - 2 * self.cot_theta * dtheta - 2 * east_phi * self.inverse_sin_theta
-        imag = -2 * dtheta_phi * self.inverse_sin_theta + 2 * self.cot_theta * east
-        return torch.complex(real, imag)
+        """Synthesize the spin-minus-two channel from coefficients ``[..., n, n]``, n at most truncation + 1."""
+        return self._synthesis(None, coefficients)[1]
+
+    def _analysis_scale(self, coefficients: Tensor, k: int) -> Tensor:
+        """Directional channels ``[..., 2, grid]`` (U, V) of the k-th selected scale, from fields' coefficients."""
+        n = self.tops[k] + 1
+        band = coefficients[..., :n, :n] * (self.kernels[k, :n] / self.wavelet_normalisation)[:, None]
+        scalar, spin = self._synthesis(band * self.eta[0, :n, None], band * self.eta[1, :n, None])
+        return torch.stack((torch.complex(scalar, torch.zeros_like(scalar)), spin), dim=-2)
+
+    def _lowpass(self, coefficients: Tensor) -> Tensor:
+        """Scaling map ``[..., grid]`` from fields' coefficients."""
+        n = self.lowpass_size
+        return self.inverse(coefficients[..., :n, :n] * self.phi[:n, None])
 
     def _gradient_adjoint(self, fields: Tensor) -> Tensor:
         """Weighted adjoint of the east/north gradient, returning scalar harmonic coefficients."""
@@ -669,12 +734,8 @@ class ComplexDirectionalSphericalWaveletTransform(Module):
     def _analysis(self, fields: Tensor) -> tuple[Tensor, Tensor]:
         """Return directional channels and the complementary scaling analysis map."""
         coefficients = self.sht(fields)
-        bands = coefficients.unsqueeze(-3) * self.kernels[..., None]
-        # Paired with the loss's 2*pi/5 orientation integral, not an arithmetic mean.
-        scalar = self.inverse(bands * self.eta[0, :, None]) / self.wavelet_normalisation
-        spin = self._spin_synthesis(bands * self.eta[1, :, None]) / self.wavelet_normalisation
-        channels = torch.stack((torch.complex(scalar, torch.zeros_like(scalar)), spin), dim=-2)
-        return channels, self.inverse(coefficients * self.phi[:, None])
+        channels = torch.stack([self._analysis_scale(coefficients, k) for k in range(len(self.scales))], dim=-3)
+        return channels, self._lowpass(coefficients)
 
     def forward(self, fields: Tensor) -> tuple[Tensor, Tensor]:
         """Analyse real float32 fields ``[..., grid]`` into channels and a scaling map."""

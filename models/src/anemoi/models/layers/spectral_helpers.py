@@ -479,6 +479,8 @@ class InverseSphericalHarmonicTransform(Module):
         Compute the ring values of a reduced grid from their Fourier coefficients, all rings together.
     irfft_rings_regular(x: Tensor) -> Tensor
         Compute complex-to-real FFTs on a regular grid.
+    legendre(x: Tensor) -> Tensor
+        Apply the inverse Legendre transform alone, giving the Fourier coefficients of every ring.
     forward(x: Tensor) -> Tensor
         Apply the inverse Legendre transform followed by the inverse ring FFTs.
 
@@ -546,8 +548,11 @@ class InverseSphericalHarmonicTransform(Module):
 
         return torch.fft.irfft(x, self.lons_per_lat[0], norm="forward").reshape(*x.shape[:-2], self.n_grid_points)
 
-    def forward(self, x: Tensor) -> Tensor:
-        """Apply the inverse Legendre transform followed by the inverse ring FFTs.
+    def legendre(self, x: Tensor) -> Tensor:
+        """Apply the inverse Legendre transform alone, giving the Fourier coefficients of every ring.
+
+        Rings are linear in their Fourier coefficients, so a per-ring factor, such as 1 / sin(colatitude), can be
+        applied to the result and several results added before one inverse ring FFT, ``irfft_rings``.
 
         Parameters
         ----------
@@ -558,7 +563,7 @@ class InverseSphericalHarmonicTransform(Module):
         Returns
         -------
         torch.Tensor
-            field [..., grid].
+            Fourier coefficients [..., latitude, zonal wavenumber m], with m up to max(l, m sizes) - 1.
         """
 
         n_l, n_m = x.shape[-2], x.shape[-1]
@@ -593,7 +598,20 @@ class InverseSphericalHarmonicTransform(Module):
         south = south[..., : self.nlat // 2, :, :]
         x = torch.cat((north, south.flip(-3)), dim=-3)  # [..., latitude, m, real/imaginary]
 
-        x = torch.view_as_complex(x)
-        x = self.irfft_rings(x)
+        return torch.view_as_complex(x)
 
-        return x
+    def forward(self, x: Tensor) -> Tensor:
+        """Apply the inverse Legendre transform followed by the inverse ring FFTs.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            spectral representation of field [..., total wavenumber l, zonal wavenumber m]. Both sizes may be
+            smaller than truncation + 1; the missing higher wavenumbers are then taken as zero.
+
+        Returns
+        -------
+        torch.Tensor
+            field [..., grid].
+        """
+        return self.irfft_rings(self.legendre(x))

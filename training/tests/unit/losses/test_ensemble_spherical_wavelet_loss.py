@@ -277,14 +277,14 @@ def test_fullgraph_score_matches_eager_with_traceable_analysis(
 ) -> None:
     loss = loss_class(**GRID_OPTIONS, variables_per_checkpoint=variables_per_checkpoint)
 
-    def traceable_analysis(fields: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def traceable_scale(fields: torch.Tensor, _k: int) -> torch.Tensor:
         scalar = torch.complex(fields, torch.zeros_like(fields))
-        spin = torch.complex(0.5 * fields, fields.roll(1, dims=-1))
-        channels = torch.stack((scalar, spin), dim=-2).unsqueeze(-3)
-        return channels.expand(*fields.shape[:-1], len(loss.scales), 2, fields.shape[-1]), 0.5 * fields
+        return torch.stack((scalar, torch.complex(0.5 * fields, fields.roll(1, dims=-1))), dim=-2)
 
-    # Isolate score capture from RingFFT's custom-autograd/cache barrier.
-    monkeypatch.setattr(loss, "_analysis", traceable_analysis)
+    # Isolate score capture from RingFFT's custom-autograd/cache barrier: the "coefficients" are the fields.
+    monkeypatch.setattr(loss.sht, "forward", lambda fields: fields)
+    monkeypatch.setattr(loss, "_analysis_scale", traceable_scale)
+    monkeypatch.setattr(loss, "_lowpass", lambda fields: 0.5 * fields)
     pred, target = _inputs(loss)
     expected = loss(pred, target)
     expected_gradient = torch.autograd.grad(expected, pred)[0]

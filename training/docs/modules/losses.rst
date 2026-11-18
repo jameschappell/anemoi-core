@@ -369,14 +369,36 @@ sum variables by default. Pass ``squash_mode="avg"`` or ``"sum"`` explicitly
 when a common variable reduction is required.
 
 ``variables_per_checkpoint`` optionally chunks variables and recomputes
-local transforms during backward. It defaults to null. Grid-sharded fields
-are redistributed across variables before transformation; communication is
-kept outside checkpointed regions. Do not copy the local Riesz score's
-``checkpoint_scales`` option into these configurations.
+local transforms during backward. It defaults to null. ``checkpoint_scales:
+true`` additionally recomputes each scale in the backward pass, so that only
+one scale of the transforms is kept in memory at a time; it lowers the peak
+memory and takes longer, and can be combined with ``variables_per_checkpoint``.
+Grid-sharded fields are redistributed across variables before transformation;
+communication is kept outside checkpointed regions.
 
-The ensemble numerical score path has full-graph tests with a traceable
-analysis substitute. This does not establish full-graph compilation through
-the real RingFFT custom-autograd/cache path, nor GPU speed or memory gains.
+Each scale is synthesised from only the degrees it holds, and scales with
+weight 0 after the first positive weight are not computed at all. The finest
+scales lie mostly beyond the truncation and cost the most, so give them
+weight 0 when they are not needed.
+
+These losses can be compiled through ``model.compile``, like the Riesz score:
+
+.. code-block:: yaml
+
+   model:
+     compile:
+       - module: anemoi.training.losses.SphericalWaveletAMSELoss
+       - module: anemoi.training.losses.SphericalWaveletJointEnergyScore
+       - module: anemoi.training.losses.SphericalWaveletPerScaleEnergyScore
+
+Only the grid-point work is compiled: the amplitude and coherence statistics, in
+real arithmetic over the orientation maps. The spherical-harmonic and ring
+transforms run as they are, because ``RingFFT``'s custom autograd functions and
+caches cannot be traced, so the whole loss cannot be compiled as one graph.
+On CPU at O96 with T190 (``inductor``, 4 variables) this made the joint
+score about 1.5 times faster and halved its peak memory, and AMSE about twice as
+fast, with values and gradients equal to about 5e-7 (the first call takes
+10 to 25 s to compile). GPU speed and memory are not measured.
 
 A combined ensemble objective can keep spatial weighting on CRPS while the
 wavelet score handles its own quadrature:

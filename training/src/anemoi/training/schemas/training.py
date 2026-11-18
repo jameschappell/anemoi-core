@@ -457,6 +457,8 @@ class SphericalWaveletSchema(EnsembleScoreLossSchema):
     "One weight per dyadic scale from j=0; leading zeros set the complementary low-pass cutoff."
     lowpass_weight: _SphericalWaveletWeight = 1.0
     variables_per_checkpoint: int | None = Field(default=None, ge=1, strict=True)
+    checkpoint_scales: bool = False
+    "Recompute each scale in the backward pass: lowers the peak memory and takes longer."
     ignore_nans: Literal[False] = False
     no_autocast: Literal[True] = True
 

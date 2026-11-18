@@ -440,6 +440,7 @@ class _BaseSphericalWaveletEnergyScore(ComplexDirectionalSphericalWaveletTransfo
         tau: float = 0.15,
         alpha: float = 0.95,
         variables_per_checkpoint: int | None = None,
+        checkpoint_scales: bool = False,
         ignore_nans: bool = False,
         no_autocast: bool = True,
     ) -> None:
@@ -477,6 +478,9 @@ class _BaseSphericalWaveletEnergyScore(ComplexDirectionalSphericalWaveletTransfo
             msg = f"scale_weights requires one weight per dyadic scale from j=0 ({count})"
             raise ValueError(msg)
         self.register_buffer("weights", weights[j_min:])
+        # Bands with weight 0 do not contribute, so they are not analysed.
+        self.active_scales = [k for k, weight in enumerate(weights[j_min:].tolist()) if weight > 0.0]
+        self.register_buffer("active_weights", weights[j_min:][self.active_scales], persistent=False)
         self.lowpass_weight = float(lowpass_weight)
         self.amp_weight = float(amp_weight)
         self.coh_weight = float(coh_weight)
@@ -484,6 +488,7 @@ class _BaseSphericalWaveletEnergyScore(ComplexDirectionalSphericalWaveletTransfo
         self.alpha = float(alpha)
         self.no_autocast = True
         self.variables_per_checkpoint = variables_per_checkpoint
+        self.checkpoint_scales = checkpoint_scales
 
     @property
     def needs_shard_layout_info(self) -> bool:
@@ -496,22 +501,21 @@ class _BaseSphericalWaveletEnergyScore(ComplexDirectionalSphericalWaveletTransfo
         root_area: torch.Tensor,
     ) -> _EnergyScoreStatistics:
         """Contract orientation-map embeddings without concatenating large feature tensors."""
-        # The nonlinear gate acts on orientation maps, not scalar/spin channels.
-        pred = torch.einsum("...mcp,oc->...mop", channels, self.orientation_phases)
-        target = torch.einsum("...cp,oc->...op", target_channels, self.orientation_phases)
+        # The nonlinear gate acts on orientation maps, not scalar/spin channels. The maps are kept as real and
+        # imaginary parts: compilers fuse real arithmetic, but run complex tensors through the eager kernels.
         orientation_weight = 2 * math.pi / self.orientation_phases.shape[0]
 
-        def features(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-            power = w.real.square() + w.imag.square()
+        def features(channels_: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            re, im = self.orientation_maps(channels_)
+            power = re.square() + im.square()
             amplitude = _safe_sqrt(power @ self.area)
             magnitude = _safe_sqrt(power).clamp_min(_TINY)
-            gain = -torch.expm1(-(power / self.tau**2)) / magnitude
-            coherence = torch.view_as_real(w * (gain * root_area))
-            # Grid-major maps can be flattened in this order without a copy.
-            return amplitude, coherence.transpose(-3, -2).flatten(-3)
+            scale = -torch.expm1(-(power / self.tau**2)) / magnitude * root_area
+            # Each orientation's real and imaginary maps are consecutive, as in the complex view of the maps.
+            return amplitude, torch.stack((re * scale, im * scale), dim=-2).flatten(-3)
 
-        amp_pred, coh_pred = features(pred)
-        amp_target, coh_target = features(target)
+        amp_pred, coh_pred = features(channels)
+        amp_target, coh_target = features(target_channels)
         amplitude = _statistics(amp_pred, amp_target)
         coherence = _statistics(coh_pred, coh_target)
         amp_weight = orientation_weight * self.amp_weight**2
@@ -523,18 +527,49 @@ class _BaseSphericalWaveletEnergyScore(ComplexDirectionalSphericalWaveletTransfo
             cross_mt=amp_weight * amplitude.cross_mt + coh_weight * coherence.cross_mt,
         )
 
+    def compile_for_training(self, **options) -> None:
+        """Compile the grid-point work of the statistics; the spectral transforms run as they are.
+
+        The transforms go through ``RingFFT``'s custom autograd functions and caches, which the compiler cannot
+        trace, whereas the statistics are plain real arithmetic.
+        """
+        self._scale_statistics = torch.compile(self._scale_statistics, **options)
+
+    def _scale_block(
+        self,
+        coefficients: torch.Tensor,
+        target_coefficients: torch.Tensor,
+        k: int,
+    ) -> tuple[torch.Tensor, ...]:
+        """Statistics of the k-th selected scale, from the coefficients of the members and of the target."""
+        channels = self._analysis_scale(coefficients, k)
+        with torch.no_grad():
+            target_channels = self._analysis_scale(target_coefficients, k)
+        stats = self._scale_statistics(channels, target_channels, self.area.sqrt())
+        return stats.norm_sq_pred, stats.norm_sq_tgt, stats.gram_mm, stats.cross_mt
+
     def _loss_fields(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         """Score fields ``[B,T,V,M,grid]`` against ``[B,T,V,grid]``."""
-        channels, lowpass = self._analysis(pred)
+        coefficients = self.sht(pred)
         with torch.no_grad():
-            target_channels, target_lowpass = self._analysis(target)
-        root_area = self.area.sqrt()
-        lowpass_weights = self.lowpass_weight * root_area
+            target_coefficients = self.sht(target)
+            target_lowpass = self._lowpass(target_coefficients)
+        lowpass = self._lowpass(coefficients)
+        lowpass_weights = self.lowpass_weight * self.area.sqrt()
         components = [_statistics(lowpass * lowpass_weights, target_lowpass * lowpass_weights)]
-        components.extend(
-            self._scale_statistics(channels[..., j, :, :], target_channels[..., j, :, :], root_area)
-            for j in range(len(self.scales))
-        )
+        for k in self.active_scales:
+            if self.checkpoint_scales and torch.is_grad_enabled():
+                block = checkpoint(
+                    self._scale_block,
+                    coefficients,
+                    target_coefficients,
+                    k,
+                    use_reentrant=False,
+                    preserve_rng_state=False,
+                )
+            else:
+                block = self._scale_block(coefficients, target_coefficients, k)
+            components.append(_EnergyScoreStatistics(*block))
         stacked = _EnergyScoreStatistics(
             norm_sq_pred=torch.stack([c.norm_sq_pred for c in components], dim=0),
             norm_sq_tgt=torch.stack([c.norm_sq_tgt for c in components], dim=0),
@@ -714,6 +749,9 @@ class SphericalWaveletJointEnergyScore(_BaseSphericalWaveletEnergyScore):
     **kwargs : Any
         Geometry, feature weights, positive ``tau`` (default 0.15), ``alpha``
         (default 0.95), and checkpointing options of the shared implementation.
+        ``variables_per_checkpoint`` recomputes groups of variables in the backward pass, and ``checkpoint_scales``
+        recomputes each scale, so that one scale of the transforms is kept in memory at a time. Both lower the
+        peak memory and take longer. Bands with weight 0 are not computed.
         ``tau`` is absolute, in the units of the normalised field: where
         |w| << tau, as in the finest bands, the coherence feature is
         w * |w| / tau**2 rather than a unit phase.
@@ -732,7 +770,7 @@ class SphericalWaveletJointEnergyScore(_BaseSphericalWaveletEnergyScore):
     name = "spherical_wavelet_joint_energy_score"
 
     def _score_components(self, components: _EnergyScoreStatistics) -> torch.Tensor:
-        weights = torch.cat((self.weights.new_ones(1), self.weights))
+        weights = torch.cat((self.active_weights.new_ones(1), self.active_weights))
 
         def combine(x: torch.Tensor) -> torch.Tensor:
             return (x * weights.reshape((-1,) + (1,) * (x.ndim - 1))).sum(0)
@@ -821,5 +859,5 @@ class SphericalWaveletPerScaleEnergyScore(_BaseSphericalWaveletEnergyScore):
 
     def _score_components(self, components: _EnergyScoreStatistics) -> torch.Tensor:
         scores = _almost_fair_energy_score(components, self.alpha)
-        weights = torch.cat((self.weights.new_tensor([self.lowpass_score_weight]), self.weights))
+        weights = torch.cat((self.active_weights.new_tensor([self.lowpass_score_weight]), self.active_weights))
         return (scores * weights.reshape((-1,) + (1,) * (scores.ndim - 1))).sum(0)

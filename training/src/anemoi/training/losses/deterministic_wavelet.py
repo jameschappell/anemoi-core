@@ -119,6 +119,9 @@ class SphericalWaveletAMSELoss(ComplexDirectionalSphericalWaveletTransform, Base
         Positive amplitude/coherence regularization. Default 1e-8.
     variables_per_checkpoint : int, optional
         Recompute transforms in variable chunks during backward.
+    checkpoint_scales : bool
+        Recompute each scale during backward, keeping one scale of the transforms in memory at a time. Lowers the
+        peak memory and takes longer. Default False.
     ignore_nans : bool
         Must be False; the transforms require complete finite fields.
     no_autocast : bool
@@ -143,6 +146,7 @@ class SphericalWaveletAMSELoss(ComplexDirectionalSphericalWaveletTransform, Base
         lowpass_weight: float = 1.0,
         eps: float = 1e-8,
         variables_per_checkpoint: int | None = None,
+        checkpoint_scales: bool = False,
         ignore_nans: bool = False,
         no_autocast: bool = True,
     ) -> None:
@@ -174,8 +178,11 @@ class SphericalWaveletAMSELoss(ComplexDirectionalSphericalWaveletTransform, Base
         self.eps = eps
         self.lowpass_weight = lowpass_weight
         self.variables_per_checkpoint = variables_per_checkpoint
+        self.checkpoint_scales = checkpoint_scales
         weights = weights[j_min:]
         self.register_buffer("weights", weights)
+        # Bands with weight 0 do not contribute, so they are not analysed.
+        self.active_scales = [k for k, weight in enumerate(weights.tolist()) if weight > 0.0]
         self.register_buffer("orientation_factors", (2 * math.pi / 5) * weights[:, None], persistent=False)
         LOGGER.info(
             "Spherical AMSE: T=%d, scales=%s, float32; Gaussian quadrature replaces grid scalers",
@@ -187,28 +194,63 @@ class SphericalWaveletAMSELoss(ComplexDirectionalSphericalWaveletTransform, Base
     def needs_shard_layout_info(self) -> bool:
         return True
 
+    def _amse_terms(self, a: torch.Tensor, t: torch.Tensor, factors: torch.Tensor) -> torch.Tensor:
+        """Weighted amplitude and coherence terms ``[..., 5]`` from channels ``[..., 2, grid]`` of one scale.
+
+        Written in real arithmetic over the orientation maps, so that a compiler can fuse it.
+        """
+        (a_re, a_im), (t_re, t_im) = self.orientation_maps(a), self.orientation_maps(t)
+
+        def average(x: torch.Tensor) -> torch.Tensor:
+            return x @ self.area
+
+        prediction_power = average(a_re.square() + a_im.square())
+        target_power = average(t_re.square() + t_im.square())
+        cross_power = average(a_re * t_re + a_im * t_im)
+        amplitude_a, amplitude_b = torch.sqrt(prediction_power + self.eps), torch.sqrt(target_power + self.eps)
+        amplitude = (amplitude_a - amplitude_b).square()
+        coherence = (
+            2
+            * torch.maximum(prediction_power, target_power)
+            * (1 - cross_power / (amplitude_a * amplitude_b + self.eps))
+        )
+        return (amplitude + coherence) * factors
+
+    def compile_for_training(self, **options) -> None:
+        """Compile the grid-point work of the loss; the spectral transforms run as they are.
+
+        The transforms go through ``RingFFT``'s custom autograd functions and caches, which the compiler cannot
+        trace, whereas the statistics are plain real arithmetic.
+        """
+        self._amse_terms = torch.compile(self._amse_terms, **options)
+
+    def _orientation_scores(
+        self,
+        coefficients: torch.Tensor,
+        target_coefficients: torch.Tensor,
+        k: int,
+    ) -> torch.Tensor:
+        """Amplitude and coherence terms ``[..., 5]`` of the k-th selected scale, weighted over the orientations."""
+        a = self._analysis_scale(coefficients, k)
+        with torch.no_grad():
+            t = self._analysis_scale(target_coefficients, k)
+        return self._amse_terms(a, t, self.orientation_factors[k])
+
     def _loss_fields(self, prediction: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         """Compute global AMSE per leading field index for inputs ``[..., grid]``."""
-        p, p_scaling = self._analysis(prediction)
+        coefficients = self.sht(prediction)
         with torch.no_grad():
-            t, t_scaling = self._analysis(target)
-
-        def statistic(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-            """Project complex channel correlations onto five orientations."""
-            matrix = torch.einsum("...jcp,...jdp,p->...jcd", a, b.conj(), self.complex_area)
-            return torch.einsum(
-                "oc,...jcd,od->...jo",
-                self.orientation_phases,
-                matrix,
-                self.orientation_phases_conj,
-            ).real
-
-        prediction_power, target_power, cross_power = statistic(p, p), statistic(t, t), statistic(p, t)
-        a, b = torch.sqrt(prediction_power + self.eps), torch.sqrt(target_power + self.eps)
-        amplitude = (a - b).square()
-        coherence = 2 * torch.maximum(prediction_power, target_power) * (1 - cross_power / (a * b + self.eps))
-        scaling = self.lowpass_weight * ((p_scaling - t_scaling).square() * self.area).sum(-1)
-        return scaling + (amplitude * self.orientation_factors + coherence * self.orientation_factors).sum((-2, -1))
+            target_coefficients = self.sht(target)
+            target_scaling = self._lowpass(target_coefficients)
+        scaling = self.lowpass_weight * ((self._lowpass(coefficients) - target_scaling).square() * self.area).sum(-1)
+        total = scaling
+        for k in self.active_scales:
+            if self.checkpoint_scales and torch.is_grad_enabled():
+                scores = checkpoint(self._orientation_scores, coefficients, target_coefficients, k, use_reentrant=False)
+            else:
+                scores = self._orientation_scores(coefficients, target_coefficients, k)
+            total = total + scores.sum(-1)
+        return total
 
     @staticmethod
     def _validate_inputs(pred: torch.Tensor, target: torch.Tensor, grid_dim: int | None) -> None:

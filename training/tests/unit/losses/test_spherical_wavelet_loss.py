@@ -19,9 +19,11 @@ from omegaconf import DictConfig
 from omegaconf import OmegaConf
 from pydantic import TypeAdapter
 from pydantic import ValidationError
+from pytest_mock import MockerFixture
 
 from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.models.layers.spherical_wavelets import ComplexDirectionalSphericalWaveletTransform
+from anemoi.models.utils.compile import mark_for_compilation
 from anemoi.training.losses import SphericalWaveletAMSELoss
 from anemoi.training.losses import SphericalWaveletJointEnergyScore
 from anemoi.training.losses import SphericalWaveletPerScaleEnergyScore
@@ -137,6 +139,87 @@ def test_amse_is_never_below_the_mse_of_the_retained_fields(seed: int) -> None:
     mse = ((pred - target).square().reshape(-1) * loss.area).sum()
     assert amse >= mse * (1 - 1e-4)
     assert amse > 1.1 * mse  # Unequal powers in every band make the bound strict.
+
+
+@pytest.mark.parametrize("loss_class", LOSSES)
+@pytest.mark.parametrize(
+    "options",
+    [{"checkpoint_scales": True}, {"checkpoint_scales": True, "variables_per_checkpoint": 1}],
+)
+def test_checkpointing_scales_gives_the_same_values_and_gradients(loss_class: type[BaseLoss], options: dict) -> None:
+    grid = {**GRID_OPTIONS, "scale_weights": [0.0, 1.0, 0.0, 2.0]}
+    eager, checkpointed = loss_class(**grid), loss_class(**grid, **options)
+    members = 1 if loss_class is SphericalWaveletAMSELoss else 3
+    generator = torch.Generator().manual_seed(11)
+    pred = torch.randn(1, 2, members, eager.n_grid_points, 2, generator=generator, requires_grad=True)
+    target = torch.randn(1, 2, 1, eager.n_grid_points, 2, generator=generator)
+    expected = eager(pred, target)
+    actual = checkpointed(pred, target)
+    torch.testing.assert_close(actual, expected, rtol=3e-5, atol=1e-6)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual, pred)[0],
+        torch.autograd.grad(expected, pred)[0],
+        rtol=2e-4,
+        atol=1e-6,
+    )
+    TypeAdapter(LossSchemas).validate_python(
+        {"_target_": f"anemoi.training.losses.{loss_class.__name__}", **grid, **options},
+    )
+
+
+def _compiled_kernel_name(loss_class: type[BaseLoss]) -> str:
+    return "_amse_terms" if loss_class is SphericalWaveletAMSELoss else "_scale_statistics"
+
+
+@pytest.mark.parametrize("loss_class", LOSSES)
+def test_compile_config_compiles_the_statistics(loss_class: type[BaseLoss], mocker: MockerFixture) -> None:
+    mocker.patch("anemoi.models.utils.compile._meets_library_versions_for_compile", return_value=True)
+    compile_mock = mocker.patch("torch.compile", side_effect=lambda kernel, **_options: kernel)
+    loss = loss_class(**GRID_OPTIONS)
+    kernel = getattr(loss, _compiled_kernel_name(loss_class))
+    model = torch.nn.Module()
+    model.add_module("loss", torch.nn.ModuleDict({"data": loss}))
+
+    mark_for_compilation(
+        model,
+        OmegaConf.create([{"module": f"{loss_class.__module__}.{loss_class.__name__}", "options": {"dynamic": False}}]),
+    )
+
+    # Only the grid-point work is compiled: the transforms go through RingFFT's custom autograd functions.
+    assert [call.args[0] for call in compile_mock.call_args_list] == [kernel]
+    assert compile_mock.call_args.kwargs == {"dynamic": False}
+
+
+@pytest.mark.parametrize("loss_class", LOSSES)
+@pytest.mark.parametrize("options", [{}, {"checkpoint_scales": True, "variables_per_checkpoint": 1}])
+def test_compiled_statistics_give_the_same_values_and_gradients(loss_class: type[BaseLoss], options: dict) -> None:
+    """The kernel traces without graph breaks. ``aot_eager`` needs no C++ compiler, and runs the traced graphs."""
+    eager, compiled = loss_class(**GRID_OPTIONS, **options), loss_class(**GRID_OPTIONS, **options)
+    compiled.compile_for_training(backend="aot_eager", fullgraph=True, dynamic=False)
+    members = 1 if loss_class is SphericalWaveletAMSELoss else 3
+    generator = torch.Generator().manual_seed(13)
+    pred = torch.randn(1, 2, members, eager.n_grid_points, 2, generator=generator, requires_grad=True)
+    target = torch.randn(1, 2, 1, eager.n_grid_points, 2, generator=generator)
+    expected, actual = eager(pred, target), compiled(pred, target)
+    torch.testing.assert_close(actual, expected, rtol=3e-5, atol=1e-6)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual, pred)[0], torch.autograd.grad(expected, pred)[0], rtol=2e-4, atol=1e-6,
+    )
+
+
+@pytest.mark.parametrize("loss_class", LOSSES)
+def test_bands_with_zero_weight_are_not_analysed(loss_class: type[BaseLoss], monkeypatch: pytest.MonkeyPatch) -> None:
+    loss = loss_class(**{**GRID_OPTIONS, "scale_weights": [0.0, 1.0, 0.0, 2.0]})
+    analysed = []
+    original = loss._analysis_scale
+    monkeypatch.setattr(
+        loss,
+        "_analysis_scale",
+        lambda coefficients, k: analysed.append(k) or original(coefficients, k),
+    )
+    members = 1 if loss_class is SphericalWaveletAMSELoss else 3
+    loss(torch.randn(1, 1, members, loss.n_grid_points, 1), torch.randn(1, 1, 1, loss.n_grid_points, 1))
+    assert sorted(set(analysed)) == [0, 2]  # Bands j = 1 and j = 3; j = 2 has no weight.
 
 
 @pytest.mark.parametrize("loss_class", LOSSES)
