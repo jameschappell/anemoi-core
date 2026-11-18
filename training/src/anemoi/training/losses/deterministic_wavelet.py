@@ -22,7 +22,7 @@ from anemoi.models.distributed.graph import all_to_all_transpose
 from anemoi.models.distributed.graph import gather_tensor
 from anemoi.models.distributed.shapes import ShardSizes
 from anemoi.models.distributed.shapes import get_shard_sizes
-from anemoi.models.layers.spherical_wavelets import SphericalWaveletTransform
+from anemoi.models.layers.spherical_wavelets import ComplexDirectionalSphericalWaveletTransform
 from anemoi.training.losses.base import BaseLoss
 from anemoi.training.losses.base import Squash_mode
 from anemoi.training.utils.enums import TensorDim
@@ -70,8 +70,28 @@ def _scale_global_scores(
     return remaining.scale_iteratively(values, subset_indices=scaler_indices)
 
 
-class SphericalWaveletAMSELoss(SphericalWaveletTransform, BaseLoss):
+class SphericalWaveletAMSELoss(ComplexDirectionalSphericalWaveletTransform, BaseLoss):
     """Global N=3 directional AMSE with complementary low-pass MSE.
+
+    This is the amplitude-and-coherence ("AMSE") distance of Subich et al. (2025), applied to the oriented band
+    maps w_j(p, gamma_o) of ``ComplexDirectionalSphericalWaveletTransform`` instead of to spherical-harmonic
+    coefficients. For a prediction w and a target v, with area-weighted ``<.>`` over the sphere, each band j and
+    orientation o has::
+
+        P_w = <|w|**2>,   P_v = <|v|**2>,   C = <Re(w * conj(v))>
+        a = sqrt(P_w + eps),   b = sqrt(P_v + eps)
+        AMSE_jo = (a - b)**2 + 2 * max(P_w, P_v) * (1 - C / (a * b + eps))
+        loss = lowpass_weight * MSE(s_w, s_v) + (2*pi/5) * sum_jo scale_weights[j] * AMSE_jo
+
+    - With max(P_w, P_v) replaced by a * b, AMSE_jo would be the mean squared error of the oriented band map.
+      Since max(P_w, P_v) >= a * b, AMSE is at least the MSE of the retained fields when all weights are 1, and
+      equal to it for equal powers. The difference penalises blur: it stays large when the powers differ.
+    - A target c times the prediction, for c > 0, is perfectly coherent: only the amplitude term is left, and the
+      loss is (1 - c)**2 times the power of the retained field.
+    - The amplitude term depends only on the power of each band and orientation, so it does not change when
+      structures move. The coherence term is a global correlation of the maps. It stays sensitive to shifts, so
+      AMSE reduces the double penalty without removing it.
+    - eps adds a bias of order eps to the loss of a perfect match, and the loss at c = 0 is not the limit c -> 0.
 
     Inputs are normalized deterministic fields ``[B, T, 1, grid, V]``. Computation
     is float32/complex64, including under mixed precision. Gaussian quadrature
@@ -103,6 +123,11 @@ class SphericalWaveletAMSELoss(SphericalWaveletTransform, BaseLoss):
         Must be False; the transforms require complete finite fields.
     no_autocast : bool
         Must be True; computation always uses float32.
+
+    References
+    ----------
+    Subich, Husain, Separovic & Yang (2025), "Fixing the Double Penalty in Data-Driven Weather Forecasting Through
+    a Modified Spherical Harmonic Loss Function", ICML 2025. arXiv:2501.19374
     """
 
     name = "spherical_wavelet_amse"

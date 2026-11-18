@@ -133,6 +133,21 @@ def test_a_perfect_ensemble_scores_zero() -> None:
     assert loss.point_scores(perfect, target).abs().max() < 1e-5
 
 
+def test_the_fair_score_is_lowest_for_ensembles_as_spread_as_the_truth() -> None:
+    """Truth and members share a signal and have independent noise. Too little or too much spread scores worse.
+
+    The score is a sum of energy scores of the structure vectors at each point, so the fair score is minimised in
+    expectation by members drawn from the distribution of the truth.
+    """
+    loss = make_loss()
+    generator = torch.Generator().manual_seed(0)
+    signal, truth = (torch.randn(64, 1, 1, N_POINTS, 1, generator=generator) for _ in range(2))
+    noise = torch.randn(64, 1, 6, N_POINTS, 1, generator=generator)
+    scores = {spread: loss(signal + spread * noise, signal + truth).item() for spread in (0.5, 1.0, 2.0)}
+    assert scores[1.0] < 0.8 * scores[0.5]
+    assert scores[1.0] < 0.8 * scores[2.0]
+
+
 def test_gradients_are_finite_for_zero_fields_and_identical_members() -> None:
     pred = torch.zeros(1, 1, 3, N_POINTS, 1, requires_grad=True)
     target = torch.zeros(1, 1, 1, N_POINTS, 1)

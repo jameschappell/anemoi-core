@@ -221,7 +221,7 @@ and the checkpoints switched off:
 Global directional spherical-wavelet losses
 ==========================================
 
-These losses use ``SphericalWaveletTransform`` on the native Gaussian grid.
+These losses use ``ComplexDirectionalSphericalWaveletTransform`` on the native Gaussian grid.
 They do not regrid or require DTCWT/s2wav dependencies. They are distinct from
 ``SphericalWaveletRieszEnergyScore``, which scores local smoothed Riesz structure
 descriptors. The existing Riesz score's settings and behavior are unchanged.

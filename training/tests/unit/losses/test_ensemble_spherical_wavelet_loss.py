@@ -191,6 +191,25 @@ def test_statistics_preserve_values_gradients_and_saved_storage(coefficient_scal
 
 
 @pytest.mark.parametrize("loss_class", LOSSES)
+def test_the_fair_score_is_lowest_for_ensembles_as_spread_as_the_truth(
+    loss_class: type[SphericalWaveletJointEnergyScore],
+) -> None:
+    """Truth and members share a signal and have independent noise. Too little or too much spread scores worse.
+
+    Both scores are energy scores in a fixed feature space, so the fair one is minimised in expectation by members
+    drawn from the distribution of the truth. The same noise is scaled for the members, to keep the comparison tight.
+    """
+    loss = loss_class(**GRID_OPTIONS, alpha=1.0)
+    generator = torch.Generator().manual_seed(0)
+    shape = (64, 1, 1, loss.n_grid_points, 1)
+    signal, truth = torch.randn(shape, generator=generator), torch.randn(shape, generator=generator)
+    noise = torch.randn(64, 1, 6, loss.n_grid_points, 1, generator=generator)
+    scores = {spread: loss(signal + spread * noise, signal + truth).item() for spread in (0.5, 1.0, 2.0)}
+    assert scores[1.0] < 0.95 * scores[0.5]
+    assert scores[1.0] < 0.95 * scores[2.0]
+
+
+@pytest.mark.parametrize("loss_class", LOSSES)
 @pytest.mark.parametrize("constant", [0.0, 1.0])
 def test_identical_and_duplicate_members_have_finite_gradients(
     loss_class: type[SphericalWaveletJointEnergyScore],

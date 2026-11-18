@@ -21,7 +21,7 @@ from pydantic import TypeAdapter
 from pydantic import ValidationError
 
 from anemoi.models.data_indices.collection import IndexCollection
-from anemoi.models.layers.spherical_wavelets import SphericalWaveletTransform
+from anemoi.models.layers.spherical_wavelets import ComplexDirectionalSphericalWaveletTransform
 from anemoi.training.losses import SphericalWaveletAMSELoss
 from anemoi.training.losses import SphericalWaveletJointEnergyScore
 from anemoi.training.losses import SphericalWaveletPerScaleEnergyScore
@@ -101,6 +101,42 @@ def test_constant_offset_is_lowpass_mse(lowpass_weight: float) -> None:
     expected = torch.tensor(4.0 * lowpass_weight)
     torch.testing.assert_close(value, expected, rtol=1e-5, atol=1e-6)
     torch.testing.assert_close(torch.autograd.grad(value, pred)[0].sum(), expected, rtol=1e-5, atol=1e-6)
+
+
+def _band_limited_fields(loss: SphericalWaveletAMSELoss, shape: tuple[int, ...], seed: int) -> torch.Tensor:
+    """Random fields ``[*shape, grid]`` that the loss's truncation keeps whole, so the frame loses nothing."""
+    generator = torch.Generator().manual_seed(seed)
+    size = loss.truncation + 1
+    coefficients = torch.randn(*shape, size, size, dtype=torch.complex64, generator=generator).tril()
+    coefficients[..., 0] = coefficients[..., 0].real
+    return loss.inverse(coefficients)
+
+
+@pytest.mark.parametrize("scale", [0.5, 1.0, 2.0])
+def test_a_rescaled_target_is_a_pure_amplitude_error(scale: float) -> None:
+    """With target = c * prediction (c > 0) every orientation map is perfectly coherent: only the amplitude is wrong.
+
+    With all weights 1 the tight frame then gives (1 - c)^2 times the power of the retained field.
+    """
+    options = {"nlat": 32, "truncation": 15, "scale_weights": [1.0] * 5}
+    loss = SphericalWaveletAMSELoss(**options)
+    fields = _band_limited_fields(loss, (1, 1, 1), seed=3)
+    pred = fields.reshape(1, 1, 1, -1, 1)
+    value = loss(pred, scale * pred)
+    expected = (1 - scale) ** 2 * (fields.square() * loss.area).sum()
+    torch.testing.assert_close(value, expected, rtol=1e-4, atol=5e-6)
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_amse_is_never_below_the_mse_of_the_retained_fields(seed: int) -> None:
+    """The max in the coherence term is at least the product of the amplitudes, so AMSE bounds the frame's MSE."""
+    loss = SphericalWaveletAMSELoss(nlat=32, truncation=15, scale_weights=[1.0] * 5)
+    pred = _band_limited_fields(loss, (1, 1, 1), seed=seed).reshape(1, 1, 1, -1, 1)
+    target = 3 * _band_limited_fields(loss, (1, 1, 1), seed=seed + 10).reshape(1, 1, 1, -1, 1)
+    amse = loss(pred, target)
+    mse = ((pred - target).square().reshape(-1) * loss.area).sum()
+    assert amse >= mse * (1 - 1e-4)
+    assert amse > 1.1 * mse  # Unequal powers in every band make the bound strict.
 
 
 @pytest.mark.parametrize("loss_class", LOSSES)
@@ -235,7 +271,7 @@ def test_full_scale_weights_infer_cutoff_and_fold_only_leading_zeros(
     expected_weights = torch.tensor(weights[j_min:])
     torch.testing.assert_close(loss.weights, expected_weights)
     torch.testing.assert_close(configured.weights, expected_weights)
-    all_bands = SphericalWaveletTransform(nlat=16, truncation=7, J_min=0)
+    all_bands = ComplexDirectionalSphericalWaveletTransform(nlat=16, truncation=7, J_min=0)
     torch.testing.assert_close(loss.kernels, all_bands.kernels[j_min:])
     torch.testing.assert_close(
         loss.phi.square(),

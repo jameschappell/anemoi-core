@@ -44,6 +44,24 @@ each point (its trace E), and how strongly and along which direction it lines up
   the local east and north directions: J_ee, J_nn and J_en.
 - The neighbours' tangent planes are tilted against the point's own. About 1 / Ls^2 of the energy ends up in the
   radial direction, which the read-off leaves out (below 1e-3 for Ls >= 32).
+
+Directional spin wavelets
+-------------------------
+``ComplexDirectionalSphericalWaveletTransform`` below uses the same dyadic scales for a different local description.
+Each band is split into a scalar channel and a spin -2 channel, which steer to any orientation.
+
+References
+----------
+- Wiaux, McEwen, Vandergheynst & Blanc (2008), "Exact reconstruction with directional wavelets on the sphere",
+  MNRAS 388, 770. doi:10.1111/j.1365-2966.2008.13448.x
+- Leistedt, McEwen, Vandergheynst & Wiaux (2013), "S2LET: A code to perform fast wavelet analysis on the sphere",
+  A&A 558, A128. arXiv:1211.1680
+- McEwen, Leistedt, Buettner, Peiris & Wiaux (2015), "Directional spin wavelets on the sphere".
+  arXiv:1509.06749
+- Goldberg, Macfarlane, Newman, Rohrlich & Sudarshan (1967), "Spin-s spherical harmonics and eth",
+  J. Math. Phys. 8, 2155. doi:10.1063/1.1705495
+- Felsberg & Sommer (2001), "The monogenic signal", IEEE Trans. Signal Process. 49, 3136.
+  doi:10.1109/78.969520
 """
 
 import math
@@ -362,8 +380,14 @@ class RieszStructureTensor(Module):
         return torch.stack([self.tensor(coeffs, k) for k in range(len(self.scales))], dim=-3)
 
 
-class SphericalWaveletTransform(Module):
-    """Steerable N=3 spherical-wavelet analysis on native Gaussian grids.
+class ComplexDirectionalSphericalWaveletTransform(Module):
+    """Steerable directional spin-wavelet frame, N=3, on native Gaussian grids.
+
+    This is a Parseval (tight) frame of complex scalar and spin -2 band maps. It follows the construction of
+    directional spin wavelets on the sphere (Wiaux et al. 2008, McEwen et al. 2015) with the dyadic S2LET scales
+    (Leistedt et al. 2013), but it is not the S2LET directional transform: there each orientation has its own
+    kernel, with a parity constraint on l + n. Here the orientation only enters through the two channels below,
+    which are steered to any angle. The channels are complex because the spin -2 channel is.
 
     Let fhat[l,m] be the spherical-harmonic coefficients of a real field f,
     retained through degree L = ``truncation``. The smooth S2LET step k(t) is
@@ -402,16 +426,29 @@ class SphericalWaveletTransform(Module):
         r(l) = 1 / sqrt((l-1)*l*(l+1)*(l+2))   for l >= 2
         r(l) = 0                              for l < 2
 
-    The factor r removes the degree-dependent gain of the derivatives.
+    The factor r removes the degree-dependent gain of the derivatives, so that S_-2 of a unit harmonic is the unit
+    spin -2 harmonic. With theta the colatitude, e_theta pointing south and e_phi east, bar_eth**2 f is the
+    trace-free part of the Hessian H of f in that frame (Goldberg et al. 1967)::
+
+        bar_eth**2 f = H_thetatheta - H_phiphi - 2i * H_thetaphi
+
     U_j is a real scalar band map, stored as complex, while V_j is a complex
     spin-minus-two map encoding directional structure in the local tangent
-    frame. An oriented response at grid point p is obtained by steering::
+    frame. For a locally plane wave cos(Phi) with wavevector at angle beta from
+    south, turned towards east, the Hessian gives V_j = -exp(-2i*beta) * U_j,
+    to within O(1/l) corrections. An oriented response at grid point p is
+    obtained by steering::
 
         w_j(p, gamma) = U_j(p) + exp(2i*gamma) * V_j(p)
         gamma_o = 2*pi*o/5,   o = 0, ..., 4
 
     Only orientation harmonics zero and two occur, giving azimuthal band-limit
-    N=3. Arbitrary angles therefore need only a linear combination of the
+    N=3 (in the S2LET sense that |n| < N). For the plane wave above,
+    w_j(p, gamma) = U_j * (1 - exp(2i*(gamma - beta))): the response vanishes
+    for gamma = beta, along the gradient, and is largest across it, along the
+    crests. The pair (U_j, V_j) is not a quadrature pair: |w_j| oscillates with
+    the wave's carrier, so amplitude, coherence and distance measures built on
+    it have to supply their own tolerance to the phase. Arbitrary angles therefore need only a linear combination of the
     two channels, not another spherical transform. ``orientation_phases``
     stores the combinations for the five sampled angles; these oriented
     maps are not materialized by ``forward``.
@@ -442,16 +479,20 @@ class SphericalWaveletTransform(Module):
 
     The weighted adjoint A^* is therefore a synthesis left inverse:
     A^* A f = f on that subspace. Its coefficient-space inner product includes
-    both spatial quadrature and the 2*pi channel weight. The representation
-    is redundant, so this is not a one-to-one inverse for arbitrary coefficient
-    arrays. Fields outside the retained subspace reconstruct only their
+    both spatial quadrature and the 2*pi channel weight. Since A^* A = I, A^*
+    is also the Moore-Penrose pseudo-inverse of A, i.e. the canonical dual
+    frame. The representation is redundant, so A A^* is not the identity on
+    coefficient arrays: it is the orthogonal projector onto the range of A.
+    Fields outside the retained subspace reconstruct only their
     retained-harmonic projection. Native-grid quadrature and floating-point
     arithmetic make these numerical, rather than bitwise, identities.
 
     ``synthesis(channels, lowpass)`` applies this weighted adjoint using explicit
     harmonic operations. The ``inverse`` attribute remains scalar harmonic
-    synthesis, not the inverse of ``forward``. The field-space projection
-    P = synthesis o forward is idempotent up to numerical error: P(P(f)) = P(f).
+    synthesis, not the inverse of ``forward``. On fields, synthesis o forward
+    is the retained-harmonic projection, which is the identity on band-limited
+    fields. On coefficients, forward o synthesis is the projector A A^*, so
+    it is idempotent up to numerical error.
 
     Real float32 inputs ``[..., grid]`` contain complete north-to-south
     Gaussian rings, with longitude zero first on each ring. Analysis returns
@@ -459,6 +500,12 @@ class SphericalWaveletTransform(Module):
     real float32 scaling map ``[..., grid]``. Scales run coarse to fine.
     Amplitude, coherence, and loss-specific distances are constructed by
     callers; analysis and synthesis operate on the full linear coefficients.
+
+    References
+    ----------
+    - Wiaux et al. (2008), MNRAS 388, 770; Leistedt et al. (2013), A&A 558, A128; McEwen et al. (2015),
+      arXiv:1509.06749: directional (spin) wavelets and S2LET scales.
+    - Goldberg et al. (1967), J. Math. Phys. 8, 2155: spin-weighted harmonics and the spin-lowering derivative.
 
     Parameters
     ----------
@@ -683,13 +730,14 @@ class SphericalWaveletTransform(Module):
         return self.inverse(coefficients)
 
 
-class InverseSphericalWaveletTransform(Module):
-    """Standalone synthesis of native-grid directional spherical-wavelet coefficients.
+class InverseComplexDirectionalSphericalWaveletTransform(Module):
+    """Standalone synthesis of native-grid complex directional spherical-wavelet coefficients.
 
     Construct with the same geometry, truncation and ``J_min`` as the forward
-    ``SphericalWaveletTransform``. This module owns its transform operators and
-    delegates to ``SphericalWaveletTransform.synthesis``, so both interfaces use
-    the same scalar/spin weighted adjoint without duplicating synthesis logic.
+    ``ComplexDirectionalSphericalWaveletTransform``. This module owns its
+    transform operators and delegates to
+    ``ComplexDirectionalSphericalWaveletTransform.synthesis``, so both interfaces
+    use the same scalar/spin weighted adjoint without duplicating synthesis logic.
 
     ``forward(channels, lowpass)`` reconstructs the retained harmonic projection,
     not frequencies discarded by truncation. Synthesis remains differentiable
@@ -719,7 +767,7 @@ class InverseSphericalWaveletTransform(Module):
         J_min: int = 4,
     ) -> None:
         super().__init__()
-        self.transform = SphericalWaveletTransform(
+        self.transform = ComplexDirectionalSphericalWaveletTransform(
             transform=transform,
             nlat=nlat,
             grid=grid,

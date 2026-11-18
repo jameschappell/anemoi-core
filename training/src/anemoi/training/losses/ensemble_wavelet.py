@@ -30,8 +30,8 @@ from anemoi.models.distributed.shapes import ShardSizes
 from anemoi.models.distributed.shapes import get_shard_sizes
 from anemoi.models.layers.spectral_transforms import octahedral_lons_per_lat
 from anemoi.models.layers.spectral_transforms import reduced_gaussian_lons_per_lat
+from anemoi.models.layers.spherical_wavelets import ComplexDirectionalSphericalWaveletTransform
 from anemoi.models.layers.spherical_wavelets import RieszStructureTensor
-from anemoi.models.layers.spherical_wavelets import SphericalWaveletTransform
 from anemoi.models.layers.spherical_wavelets import scale_degree_ranges
 from anemoi.training.losses.base import BaseLoss
 from anemoi.training.losses.base import Squash_mode
@@ -108,6 +108,12 @@ class SphericalWaveletRieszEnergyScore(BaseLoss):
     lined up the right way, and tolerates small shifts in the position of each crest. The transforms need the
     whole grid: on a sharded grid the fields are spread over the variables for the transforms and back
     afterwards.
+
+    Each point has its own energy score, over the vector v, so the score is proper for the distribution of
+    the structure statistics at each point (Gneiting & Raftery 2007). It does not score how those statistics
+    are correlated between points, nor the phase of the crests, which is what the structure tensor discards.
+    The smoothing is what gives it the tolerance to shifts. The tensor of the Riesz pair follows the monogenic
+    signal of Felsberg & Sommer (2001).
 
     The finest scale lies mostly beyond the truncation; give it weight 0.
 
@@ -419,7 +425,7 @@ def _statistics(pred: torch.Tensor, target: torch.Tensor) -> _EnergyScoreStatist
     )
 
 
-class _BaseSphericalWaveletEnergyScore(SphericalWaveletTransform, BaseLoss, ABC):
+class _BaseSphericalWaveletEnergyScore(ComplexDirectionalSphericalWaveletTransform, BaseLoss, ABC):
     def __init__(
         self,
         *,
@@ -680,6 +686,14 @@ class SphericalWaveletJointEnergyScore(_BaseSphericalWaveletEnergyScore):
     nonnegative against roundoff; square-root gradients use ``_TINY`` as their
     squared-input floor without adding it to the forward distances.
 
+    Propriety: each ES_alpha is the energy score of Gneiting & Raftery (2007) in a fixed feature space, with
+    Euclidean distance. For alpha=1 it is the fair version of Ferro (2014); alpha<1 is the almost-fair
+    version of Lang et al. (2024). The energy score is strictly proper on feature vectors, so it is proper
+    for fields too, but only strictly so for the part of the field that the features determine. Zero-weight
+    bands, ``coh_weight=0`` and harmonics above the truncation are invisible to it. Only the amplitude
+    features ignore phase: the coherence features keep it, so the score is sensitive to the position of
+    structures, unlike the Riesz energy score.
+
     "Joint" refers to bands and feature types, not variables or output times:
     each variable/time field is scored separately. Gaussian quadrature already
     integrates the grid, so grid scalers are excluded; variable/time scalers
@@ -700,6 +714,19 @@ class SphericalWaveletJointEnergyScore(_BaseSphericalWaveletEnergyScore):
     **kwargs : Any
         Geometry, feature weights, positive ``tau`` (default 0.15), ``alpha``
         (default 0.95), and checkpointing options of the shared implementation.
+        ``tau`` is absolute, in the units of the normalised field: where
+        |w| << tau, as in the finest bands, the coherence feature is
+        w * |w| / tau**2 rather than a unit phase.
+
+    References
+    ----------
+    - Gneiting & Raftery (2007), "Strictly Proper Scoring Rules, Prediction, and Estimation", J. Am. Stat.
+      Assoc. 102, 359. doi:10.1198/016214506000001437
+    - Ferro (2014), "Fair scores for ensemble forecasts", Q. J. R. Meteorol. Soc. 140, 1917.
+      doi:10.1002/qj.2270
+    - Lang et al. (2024), "AIFS-CRPS: Ensemble forecasting using a model trained with a loss function based on the
+      continuous ranked probability score". arXiv:2412.15832
+    - Subich et al. (2025), arXiv:2501.19374, for the amplitude and coherence split.
     """
 
     name = "spherical_wavelet_joint_energy_score"
@@ -752,6 +779,11 @@ class SphericalWaveletPerScaleEnergyScore(_BaseSphericalWaveletEnergyScore):
       joint loss, a single distance does not trade contributions across bands
       before the square root. In general, a weighted sum of energy scores
       is not the energy score of a weighted concatenated embedding.
+
+    Each block is an energy score in its own feature space, so each is proper
+    and so is their nonnegative weighted sum (Gneiting & Raftery 2007). It is
+    not the energy score of any single embedding, and the blocks are weighted
+    after the square root.
 
     Each variable/time field is scored separately; variable/time scalers apply
     after the scores are combined and variables are summed by default.

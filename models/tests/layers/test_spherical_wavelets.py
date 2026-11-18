@@ -18,10 +18,10 @@ from anemoi.models.layers.spectral_helpers import InverseSphericalHarmonicTransf
 from anemoi.models.layers.spectral_helpers import SphericalHarmonicTransform
 from anemoi.models.layers.spectral_helpers import latitude_quadrature
 from anemoi.models.layers.spectral_transforms import octahedral_lons_per_lat
-from anemoi.models.layers.spherical_wavelets import InverseSphericalWaveletTransform
+from anemoi.models.layers.spherical_wavelets import ComplexDirectionalSphericalWaveletTransform
+from anemoi.models.layers.spherical_wavelets import InverseComplexDirectionalSphericalWaveletTransform
 from anemoi.models.layers.spherical_wavelets import RieszStructureTensor
 from anemoi.models.layers.spherical_wavelets import SphericalGradient
-from anemoi.models.layers.spherical_wavelets import SphericalWaveletTransform
 from anemoi.models.layers.spherical_wavelets import s2let_step
 from anemoi.models.layers.spherical_wavelets import scale_degree_ranges
 from anemoi.models.layers.spherical_wavelets import wavelet_kernels
@@ -53,7 +53,7 @@ def band_limited(lons_per_lat: list[int], batch: int, truncation: int, seed: int
 
 
 def directional_adjoint_synthesis(
-    transform: SphericalWaveletTransform,
+    transform: ComplexDirectionalSphericalWaveletTransform,
     channels: torch.Tensor,
     lowpass: torch.Tensor,
 ) -> torch.Tensor:
@@ -81,8 +81,8 @@ def test_directional_frame_preserves_energy_and_has_adjoint_synthesis(
     truncation: int,
     j_min: int,
 ) -> None:
-    transform = SphericalWaveletTransform(**grid_options, truncation=truncation, J_min=j_min)
-    inverse = InverseSphericalWaveletTransform(**grid_options, truncation=truncation, J_min=j_min)
+    transform = ComplexDirectionalSphericalWaveletTransform(**grid_options, truncation=truncation, J_min=j_min)
+    inverse = InverseComplexDirectionalSphericalWaveletTransform(**grid_options, truncation=truncation, J_min=j_min)
     fields = band_limited(transform.sht.lons_per_lat, 1, truncation, seed=7).float()
     channels, lowpass = transform(fields)
     orientations = torch.einsum("...jcp,oc->...jop", channels, transform.orientation_phases)
@@ -104,8 +104,12 @@ def test_synthesis_apis_match_full_adjoint_and_have_correct_gradients(
     dtype: torch.dtype,
     standalone: bool,
 ) -> None:
-    transform = SphericalWaveletTransform(nlat=16, truncation=7, J_min=1)
-    synthesis = InverseSphericalWaveletTransform(nlat=16, truncation=7, J_min=1) if standalone else transform.synthesis
+    transform = ComplexDirectionalSphericalWaveletTransform(nlat=16, truncation=7, J_min=1)
+    synthesis = (
+        InverseComplexDirectionalSphericalWaveletTransform(nlat=16, truncation=7, J_min=1)
+        if standalone
+        else transform.synthesis
+    )
     generator = torch.Generator().manual_seed(7)
     shape = (*leading_shape, len(transform.scales), 2, transform.n_grid_points)
     channels = torch.complex(
@@ -129,8 +133,8 @@ def test_synthesis_apis_match_full_adjoint_and_have_correct_gradients(
 
 @pytest.mark.parametrize("leading_shape", [(), (2, 3)])
 def test_analysis_synthesis_field_projection_is_idempotent(leading_shape: tuple[int, ...]) -> None:
-    transform = SphericalWaveletTransform(nlat=32, truncation=15, J_min=1)
-    inverse = InverseSphericalWaveletTransform(nlat=32, truncation=15, J_min=1)
+    transform = ComplexDirectionalSphericalWaveletTransform(nlat=32, truncation=15, J_min=1)
+    inverse = InverseComplexDirectionalSphericalWaveletTransform(nlat=32, truncation=15, J_min=1)
     fields = torch.randn(*leading_shape, transform.n_grid_points, generator=torch.Generator().manual_seed(7))
     projected = inverse(*transform(fields))
     repeated = inverse(*transform(projected))
@@ -141,8 +145,8 @@ def test_analysis_synthesis_field_projection_is_idempotent(leading_shape: tuple[
 
 @pytest.mark.parametrize("leading_shape", [(), (2, 3)])
 def test_synthesis_analysis_coefficient_projection_is_idempotent(leading_shape: tuple[int, ...]) -> None:
-    transform = SphericalWaveletTransform(nlat=32, truncation=15, J_min=1)
-    inverse = InverseSphericalWaveletTransform(nlat=32, truncation=15, J_min=1)
+    transform = ComplexDirectionalSphericalWaveletTransform(nlat=32, truncation=15, J_min=1)
+    inverse = InverseComplexDirectionalSphericalWaveletTransform(nlat=32, truncation=15, J_min=1)
     generator = torch.Generator().manual_seed(7)
     channels = torch.randn(
         *leading_shape, len(transform.scales), 2, transform.n_grid_points, dtype=torch.complex64, generator=generator
@@ -159,8 +163,12 @@ def test_synthesis_analysis_coefficient_projection_is_idempotent(leading_shape: 
 
 @pytest.mark.parametrize("standalone", [False, True])
 def test_synthesis_works_without_gradients(standalone: bool) -> None:
-    transform = SphericalWaveletTransform(nlat=32, truncation=15, J_min=1)
-    synthesis = InverseSphericalWaveletTransform(nlat=32, truncation=15, J_min=1) if standalone else transform.synthesis
+    transform = ComplexDirectionalSphericalWaveletTransform(nlat=32, truncation=15, J_min=1)
+    synthesis = (
+        InverseComplexDirectionalSphericalWaveletTransform(nlat=32, truncation=15, J_min=1)
+        if standalone
+        else transform.synthesis
+    )
     fields = band_limited(transform.sht.lons_per_lat, 1, 15, seed=7).float()
     channels, lowpass = transform(fields)
     channels.requires_grad_()
@@ -174,7 +182,7 @@ def test_synthesis_works_without_gradients(standalone: bool) -> None:
 
 
 def test_synthesis_rejects_incompatible_inputs() -> None:
-    transform = SphericalWaveletTransform(nlat=16, truncation=7, J_min=1)
+    transform = ComplexDirectionalSphericalWaveletTransform(nlat=16, truncation=7, J_min=1)
     channels, lowpass = transform(torch.ones(transform.n_grid_points))
     for maps, scaling, exception, message in (
         (channels[..., :-1], lowpass, ValueError, "channels"),
@@ -190,7 +198,7 @@ def test_synthesis_rejects_incompatible_inputs() -> None:
 
 
 def test_directional_synthesis_discards_harmonics_above_the_truncation() -> None:
-    transform = SphericalWaveletTransform(nlat=32, truncation=15, J_min=1)
+    transform = ComplexDirectionalSphericalWaveletTransform(nlat=32, truncation=15, J_min=1)
     retained = band_limited(transform.sht.lons_per_lat, 2, 15, seed=7).float()
     coefficients = torch.zeros(17, 17, dtype=torch.complex64)
     coefficients[16, 0] = 1
@@ -208,11 +216,11 @@ def test_directional_synthesis_discards_harmonics_above_the_truncation() -> None
 
 @pytest.mark.parametrize("j_min", [0, 1, 4])
 def test_directional_cutoff_preserves_the_complementary_partition(j_min: int) -> None:
-    transform = SphericalWaveletTransform(nlat=32, truncation=15, J_min=j_min)
+    transform = ComplexDirectionalSphericalWaveletTransform(nlat=32, truncation=15, J_min=j_min)
     torch.testing.assert_close(
         transform.phi.square() + transform.kernels.square().sum(0), torch.ones(16), atol=1e-7, rtol=1e-7
     )
-    all_bands = SphericalWaveletTransform(nlat=32, truncation=15, J_min=0)
+    all_bands = ComplexDirectionalSphericalWaveletTransform(nlat=32, truncation=15, J_min=0)
     torch.testing.assert_close(
         transform.phi.square(), all_bands.phi.square() + all_bands.kernels[:j_min].square().sum(0)
     )
@@ -226,7 +234,7 @@ def test_directional_cutoff_preserves_the_complementary_partition(j_min: int) ->
 
 @pytest.mark.parametrize("leading_shape", [(), (2, 3)])
 def test_directional_spin_synthesis_matches_independent_longitude_derivatives(leading_shape: tuple[int, ...]) -> None:
-    transform = SphericalWaveletTransform(nlat=32, truncation=15, J_min=1)
+    transform = ComplexDirectionalSphericalWaveletTransform(nlat=32, truncation=15, J_min=1)
     fields = torch.randn(*leading_shape, transform.n_grid_points, requires_grad=True)
     coefficients = transform.sht(fields)
     a = coefficients * transform.spin_normalisation[:, None]
@@ -248,6 +256,84 @@ def test_directional_spin_synthesis_matches_independent_longitude_derivatives(le
     expected_gradient = torch.autograd.grad((expected.conj() * probe).real.sum(), fields, retain_graph=True)[0]
     actual_gradient = torch.autograd.grad((actual.conj() * probe).real.sum(), fields)[0]
     torch.testing.assert_close(actual_gradient, expected_gradient, rtol=1e-4, atol=1e-7)
+
+
+def test_spin_synthesis_gives_the_goldberg_spin_minus_two_harmonics() -> None:
+    """The spin channel of a harmonic is the closed-form spin-weighted harmonic, with the sign of Goldberg et al.
+
+    The transform's harmonics are the orthonormal ones divided by sqrt(4 pi), so that factor is taken out. A real
+    field with order m > 0 has both +m and -m, hence the sum of the two spin harmonics.
+    """
+    transform = ComplexDirectionalSphericalWaveletTransform(nlat=32, truncation=15, J_min=0)
+    latitude, longitude, _ = point_coordinates(transform.sht.lons_per_lat)
+    cos_theta, sin_theta = torch.from_numpy(np.sin(latitude)).float(), torch.from_numpy(np.cos(latitude)).float()
+    longitude = torch.from_numpy(longitude).float()
+    norm = 1.0 / math.sqrt(4.0 * math.pi)
+
+    def harmonic(degree: int, order: int) -> torch.Tensor:
+        coefficients = torch.zeros(16, 16, dtype=torch.complex64)
+        coefficients[degree, order] = 1
+        return transform._spin_synthesis(coefficients)
+
+    def phase(angle: torch.Tensor) -> torch.Tensor:
+        return torch.polar(torch.ones_like(angle), angle)
+
+    # Spin -2 harmonics of degree 2 and 3 with order 0
+    expected_20 = norm * math.sqrt(15 / (32 * math.pi)) * sin_theta**2
+    expected_30 = norm * math.sqrt(105 / (2 * math.pi)) / 4 * cos_theta * sin_theta**2
+    # Degree 2 with order +-2: sqrt(5 / (64 pi)) (1 -+ cos(theta))^2 exp(+-2 i phi)
+    expected_22 = (
+        norm
+        * math.sqrt(5 / (64 * math.pi))
+        * ((1 + cos_theta) ** 2 * phase(2 * longitude) + (1 - cos_theta) ** 2 * phase(-2 * longitude))
+    )
+    for actual, expected in (
+        (harmonic(2, 0), expected_20),
+        (harmonic(3, 0), expected_30),
+        (harmonic(2, 2), expected_22),
+    ):
+        torch.testing.assert_close(actual, expected.to(torch.complex64), rtol=0, atol=1e-5)
+
+
+@pytest.mark.parametrize(("latitude", "longitude"), [(0.0, 0.0), (0.6, 2.0), (-0.5, 4.0)])
+@pytest.mark.parametrize("angle", [0.0, 0.5, 1.0, 2.0, -1.2])
+def test_a_local_plane_wave_has_a_spin_channel_set_by_the_direction_of_its_gradient(
+    latitude: float, longitude: float, angle: float
+) -> None:
+    """A wave packet with gradient at ``angle`` from south, turned towards east, has V / U = -exp(-2i angle).
+
+    Then the oriented response U + exp(2i gamma) V is zero for gamma = angle, along the gradient, and largest
+    across it, along the crests. This fixes the sign and the conjugation of V, which the energy and adjoint
+    identities do not see.
+    """
+    transform = ComplexDirectionalSphericalWaveletTransform(nlat=64, truncation=31, J_min=4)
+    colatitude, _ = latitude_quadrature(64, "legendre-gauss")
+    theta = np.repeat(colatitude, transform.sht.lons_per_lat)
+    phi = np.concatenate([2 * np.pi * np.arange(n) / n for n in transform.sht.lons_per_lat])
+    points = np.stack([np.sin(theta) * np.cos(phi), np.sin(theta) * np.sin(phi), np.cos(theta)])
+
+    theta0 = 0.5 * np.pi - latitude
+    centre = np.array([np.sin(theta0) * np.cos(longitude), np.sin(theta0) * np.sin(longitude), np.cos(theta0)])
+    south = np.array([np.cos(theta0) * np.cos(longitude), np.cos(theta0) * np.sin(longitude), -np.sin(theta0)])
+    east = np.array([-np.sin(longitude), np.cos(longitude), 0.0])
+    direction = np.cos(angle) * south + np.sin(angle) * east
+    window = np.exp(-((points - centre[:, None]) ** 2).sum(0) / (2 * 0.4**2))
+    wavenumber = 16.0  # the peak of scale 4
+    field = torch.from_numpy(window * np.cos(wavenumber * (direction @ points))).float()
+
+    channels, _ = transform(field)
+    u, v = channels[0, 0].numpy(), channels[0, 1].numpy()
+    assert np.abs(u.imag).max() == 0
+    weight = window * transform.area.numpy()
+    ratio = (weight * u.real * v).sum() / (weight * u.real**2).sum()
+    expected = -np.exp(-2j * angle)
+    assert abs(np.angle(ratio / expected)) < 0.15
+    assert 0.3 < abs(ratio) < 1.1
+
+    def response_energy(gamma: float) -> float:
+        return float((weight * np.abs(u + np.exp(2j * gamma) * v) ** 2).sum())
+
+    assert response_energy(angle) < 0.15 * response_energy(angle + 0.5 * np.pi)
 
 
 def test_the_step_is_the_s2let_step() -> None:
