@@ -392,7 +392,11 @@ These losses can be compiled through ``model.compile``, like the Riesz score:
        - module: anemoi.training.losses.SphericalWaveletPerScaleEnergyScore
 
 Only the grid-point work is compiled: the amplitude and coherence statistics, in
-real arithmetic over the orientation maps. The spherical-harmonic and ring
+real arithmetic over the orientation maps. For the ensemble scores the products
+of the feature vectors (member Gram matrices and cross terms) are written as
+fused multiply-and-sum reductions when compiled. Eagerly they stay matrix
+products: cuBLAS runs them with small-N GEMV kernels well below memory bandwidth,
+but the fused form would need a much larger intermediate tensor without a compiler. The spherical-harmonic and ring
 transforms run as they are, because ``RingFFT``'s custom autograd functions and
 caches cannot be traced, so the whole loss cannot be compiled as one graph.
 On CPU at O96 with T190 (``inductor``, 4 variables) this made the joint

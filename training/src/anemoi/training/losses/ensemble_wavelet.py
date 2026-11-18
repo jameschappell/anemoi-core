@@ -425,6 +425,22 @@ def _statistics(pred: torch.Tensor, target: torch.Tensor) -> _EnergyScoreStatist
     )
 
 
+def _fused_statistics(pred: torch.Tensor, target: torch.Tensor) -> _EnergyScoreStatistics:
+    """The same contractions as ``_statistics``, written as products and sums for a compiler to fuse.
+
+    The features are millions long and there are only a few members, which is the shape cuBLAS handles with
+    small-N GEMV kernels that run far below memory bandwidth. As one fused reduction, the features are read once.
+    Run eagerly this would build a ``[..., members, members, features]`` tensor, so use it in compiled code only.
+    """
+    gram_mm = (pred.unsqueeze(-2) * pred.unsqueeze(-3)).sum(-1)
+    return _EnergyScoreStatistics(
+        norm_sq_pred=gram_mm.diagonal(dim1=-2, dim2=-1),
+        norm_sq_tgt=target.square().sum(-1),
+        gram_mm=gram_mm,
+        cross_mt=(pred * target.unsqueeze(-2)).sum(-1),
+    )
+
+
 class _BaseSphericalWaveletEnergyScore(ComplexDirectionalSphericalWaveletTransform, BaseLoss, ABC):
     def __init__(
         self,
@@ -489,6 +505,7 @@ class _BaseSphericalWaveletEnergyScore(ComplexDirectionalSphericalWaveletTransfo
         self.no_autocast = True
         self.variables_per_checkpoint = variables_per_checkpoint
         self.checkpoint_scales = checkpoint_scales
+        self.fused_statistics = False
 
     @property
     def needs_shard_layout_info(self) -> bool:
@@ -516,8 +533,9 @@ class _BaseSphericalWaveletEnergyScore(ComplexDirectionalSphericalWaveletTransfo
 
         amp_pred, coh_pred = features(channels)
         amp_target, coh_target = features(target_channels)
-        amplitude = _statistics(amp_pred, amp_target)
-        coherence = _statistics(coh_pred, coh_target)
+        statistics = _fused_statistics if self.fused_statistics else _statistics
+        amplitude = statistics(amp_pred, amp_target)
+        coherence = statistics(coh_pred, coh_target)
         amp_weight = orientation_weight * self.amp_weight**2
         coh_weight = orientation_weight * self.coh_weight**2
         return _EnergyScoreStatistics(
@@ -533,6 +551,9 @@ class _BaseSphericalWaveletEnergyScore(ComplexDirectionalSphericalWaveletTransfo
         The transforms go through ``RingFFT``'s custom autograd functions and caches, which the compiler cannot
         trace, whereas the statistics are plain real arithmetic.
         """
+        # cuBLAS runs the products of the huge feature vectors far below memory bandwidth; fused, they are one
+        # reduction. Eagerly that would need a much larger tensor, so it is only switched on for compiled code.
+        self.fused_statistics = True
         self._scale_statistics = torch.compile(self._scale_statistics, **options)
 
     def _scale_block(

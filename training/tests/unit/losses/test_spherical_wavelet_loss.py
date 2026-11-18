@@ -203,7 +203,10 @@ def test_compiled_statistics_give_the_same_values_and_gradients(loss_class: type
     expected, actual = eager(pred, target), compiled(pred, target)
     torch.testing.assert_close(actual, expected, rtol=3e-5, atol=1e-6)
     torch.testing.assert_close(
-        torch.autograd.grad(actual, pred)[0], torch.autograd.grad(expected, pred)[0], rtol=2e-4, atol=1e-6,
+        torch.autograd.grad(actual, pred)[0],
+        torch.autograd.grad(expected, pred)[0],
+        rtol=2e-4,
+        atol=1e-6,
     )
 
 

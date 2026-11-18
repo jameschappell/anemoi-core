@@ -18,7 +18,9 @@ from anemoi.training.losses import SphericalWaveletJointEnergyScore
 from anemoi.training.losses import SphericalWaveletPerScaleEnergyScore
 from anemoi.training.losses.ensemble_wavelet import _TINY
 from anemoi.training.losses.ensemble_wavelet import _EnergyScoreStatistics
+from anemoi.training.losses.ensemble_wavelet import _fused_statistics
 from anemoi.training.losses.ensemble_wavelet import _safe_sqrt
+from anemoi.training.losses.ensemble_wavelet import _statistics
 from anemoi.training.schemas.training import LossSchemas
 
 LOSSES = (SphericalWaveletJointEnergyScore, SphericalWaveletPerScaleEnergyScore)
@@ -207,6 +209,20 @@ def test_the_fair_score_is_lowest_for_ensembles_as_spread_as_the_truth(
     scores = {spread: loss(signal + spread * noise, signal + truth).item() for spread in (0.5, 1.0, 2.0)}
     assert scores[1.0] < 0.95 * scores[0.5]
     assert scores[1.0] < 0.95 * scores[2.0]
+
+
+def test_fused_statistics_match_the_matrix_products() -> None:
+    """The multiply-and-sum form used in compiled code gives the same Gram matrices, norms and gradients."""
+    generator = torch.Generator().manual_seed(2)
+    pred = torch.randn(2, 4, 500, generator=generator, requires_grad=True)
+    target = torch.randn(2, 500, generator=generator)
+    expected, actual = _statistics(pred, target), _fused_statistics(pred, target)
+    for name in ("norm_sq_pred", "norm_sq_tgt", "gram_mm", "cross_mt"):
+        torch.testing.assert_close(getattr(actual, name), getattr(expected, name), rtol=1e-5, atol=1e-5)
+    weights = torch.randn(4, 4, generator=generator)
+    expected_gradient = torch.autograd.grad((expected.gram_mm * weights).sum() + expected.cross_mt.sum(), pred)[0]
+    actual_gradient = torch.autograd.grad((actual.gram_mm * weights).sum() + actual.cross_mt.sum(), pred)[0]
+    torch.testing.assert_close(actual_gradient, expected_gradient, rtol=1e-5, atol=1e-5)
 
 
 @pytest.mark.parametrize("loss_class", LOSSES)
