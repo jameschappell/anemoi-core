@@ -12,6 +12,7 @@
 import logging
 import math
 from collections.abc import Sequence
+from typing import Any
 from typing import Literal
 
 import torch
@@ -189,6 +190,12 @@ class SphericalWaveletAMSELoss(ComplexDirectionalSphericalWaveletTransform, Base
             self.truncation,
             self.scales,
         )
+
+    def __getstate__(self) -> dict[str, Any]:
+        """State for copies: a compiled kernel stays tied to the loss it was made for, so copies run eagerly."""
+        state = self.__dict__.copy()
+        state.pop("_amse_terms", None)
+        return state
 
     @property
     def needs_shard_layout_info(self) -> bool:

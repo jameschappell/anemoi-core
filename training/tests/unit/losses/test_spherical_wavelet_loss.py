@@ -7,6 +7,7 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
+import copy
 import math
 from datetime import timedelta
 from pathlib import Path
@@ -208,6 +209,26 @@ def test_compiled_statistics_give_the_same_values_and_gradients(loss_class: type
         rtol=2e-4,
         atol=1e-6,
     )
+
+
+@pytest.mark.parametrize("loss_class", LOSSES)
+def test_a_copy_of_a_compiled_loss_runs_eagerly(loss_class: type[BaseLoss]) -> None:
+    """The loss plots copy the loss. A compiled kernel is tied to the original loss, so the copy must not keep it."""
+    name = _compiled_kernel_name(loss_class)
+    loss = loss_class(**GRID_OPTIONS)
+    loss.compile_for_training(backend="aot_eager", dynamic=False)
+    duplicate = copy.deepcopy(loss)
+
+    assert name in vars(loss)
+    assert name not in vars(duplicate)  # the copy uses the method of the class
+    if hasattr(loss, "fused_statistics"):
+        assert loss.fused_statistics
+        assert not duplicate.fused_statistics  # the fused sums are for compiled code only
+    members = 1 if loss_class is SphericalWaveletAMSELoss else 3
+    generator = torch.Generator().manual_seed(17)
+    pred = torch.randn(1, 2, members, loss.n_grid_points, 2, generator=generator)
+    target = torch.randn(1, 2, 1, loss.n_grid_points, 2, generator=generator)
+    torch.testing.assert_close(duplicate(pred, target), loss(pred, target), rtol=3e-5, atol=1e-6)
 
 
 @pytest.mark.parametrize("loss_class", LOSSES)

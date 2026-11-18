@@ -507,6 +507,19 @@ class _BaseSphericalWaveletEnergyScore(ComplexDirectionalSphericalWaveletTransfo
         self.checkpoint_scales = checkpoint_scales
         self.fused_statistics = False
 
+    def __getstate__(self) -> dict[str, Any]:
+        """State for copies: a compiled kernel stays tied to the loss it was made for, so copies run eagerly.
+
+        ``copy.deepcopy`` keeps a function as it is, and the compiled ``_scale_statistics`` is bound to the original
+        loss. A copy, such as the one the loss plots make, would then run the original's kernel, with its buffers
+        and its compile state. Without the kernel the copy uses the method of the class, and the fused sums, which
+        are for compiled code only, are switched off.
+        """
+        state = self.__dict__.copy()
+        state.pop("_scale_statistics", None)
+        state["fused_statistics"] = False
+        return state
+
     @property
     def needs_shard_layout_info(self) -> bool:
         return True
